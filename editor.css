@@ -1,0 +1,84 @@
+:root {
+  color-scheme: light dark;
+  color: var(--orca-foreground, CanvasText);
+  background: var(--orca-background, Canvas);
+  font: 14px/20px var(--orca-font-family, system-ui, sans-serif);
+}
+
+:root.font-compact { font-size: 12px; line-height: 16px; }
+
+body { margin: 0; }
+main { padding: 0 8px 8px; }
+header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--orca-background, Canvas);
+  color: var(--orca-muted-foreground, inherit);
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--orca-border, GrayText);
+  border-radius: 4px;
+  padding: 2px 7px;
+}
+button:disabled { opacity: .55; }
+#refresh { display: inline-flex; align-items: center; gap: 4px; }
+.refresh-icon { display: inline-block; line-height: 1; }
+#refresh:disabled .refresh-icon { animation: refresh-spin .8s linear infinite; }
+@keyframes refresh-spin { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) {
+  #refresh:disabled .refresh-icon { animation: none; }
+}
+#notice { margin: 4px; }
+section + section { margin-top: 10px; }
+h2 {
+  margin: 3px 4px 4px;
+  color: var(--orca-muted-foreground, inherit);
+  font-size: inherit;
+  font-weight: 500;
+}
+
+summary {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  padding: 0 4px;
+  border-radius: 4px;
+  cursor: pointer;
+  list-style: none;
+}
+summary::-webkit-details-marker { display: none; }
+summary:hover, summary:focus-visible, details[open] > summary {
+  background: var(--orca-muted, color-mix(in srgb, currentColor 9%, transparent));
+}
+summary img { flex: none; }
+.item-number, summary time {
+  flex: none;
+  color: var(--orca-muted-foreground, inherit);
+}
+.item-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.item-body {
+  overflow-wrap: anywhere;
+  margin: 2px 0 4px 37px;
+}
+.item-body p { margin: 0 0 4px; }
+.item-chat { color: var(--orca-muted-foreground, inherit); }
+.decision-group ol { margin: 0 0 4px; padding-inline-start: 26px; }
+.decision-group li { padding: 2px 0; }
+.decision-label, .decision-detail { display: block; }
+.decision-detail { color: var(--orca-muted-foreground, inherit); }

@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Task Overview</title>
+    <link rel="stylesheet" href="./editor.css">
+    <script type="module" src="./src/editor.ts"></script>
+  </head>
+  <body>
+    <main aria-label="Task Overview">
+      <header>
+        <button id="refresh" type="button"><span class="refresh-icon" aria-hidden="true">⟳</span>Refresh</button>
+        <span>Last refresh: <time id="last-refresh">Not yet</time></span>
+      </header>
+      <p id="notice" role="status">Loading Items…</p>
+      <div id="items"></div>
+    </main>
+  </body>
+</html>

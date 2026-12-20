@@ -1,0 +1,48 @@
+{
+  "manifestVersion": 2,
+  "id": "task-overview",
+  "name": "Task Overview",
+  "version": "0.1.0",
+  "description": "Review Items and work across selected Orca bots in a sidebar or workspace tab.",
+  "engines": {
+    "orca": ">=1.4.316"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "task-overview",
+        "title": "Task Overview",
+        "icon": "bar-chart-3",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "task-overview-editor",
+        "title": "Task Overview",
+        "extensions": [
+          ".taskoverview"
+        ],
+        "entry": "editor.html"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "task-overview-tab",
+        "title": "Task Overview",
+        "extension": ".taskoverview"
+      }
+    ]
+  },
+  "publisher": "dennysan7",
+  "repository": "https://github.com/dennysan7/orca-task-overview"
+}
