@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "task-overview",
   "name": "Task Overview",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Review Items and work across selected Orca bots in a sidebar or workspace tab.",
   "engines": {
     "orca": ">=1.4.316"

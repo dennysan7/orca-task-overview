@@ -77,6 +77,88 @@ test('shows native decision prompts and options only in expanded Needs you detai
   await view.unmount()
 })
 
+test('decision options prepare owner-bound drafts for local and paired duplicate names without stale fallback', async () => {
+  const local: BotSource = {
+    key: '11111111-1111-4111-8111-111111111111::aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    botId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    botName: 'Shared Owner',
+    label: 'Shared Owner',
+    runtimeId: '11111111-1111-4111-8111-111111111111',
+    selector: 'local',
+    environment: 'Local'
+  }
+  const paired: BotSource = {
+    ...local,
+    key: '22222222-2222-4222-8222-222222222222::bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    botId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    runtimeId: '22222222-2222-4222-8222-222222222222',
+    selector: 'paired-runtime',
+    environment: 'Paired Runtime'
+  }
+  const stale: BotSource = {
+    ...local,
+    key: '33333333-3333-4333-8333-333333333333::cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    botId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    runtimeId: '33333333-3333-4333-8333-333333333333',
+    selector: 'stale-runtime',
+    environment: 'Stale Runtime'
+  }
+  const decision = [{ question: 'Choose one', replies: [{ label: 'First option' }, { label: 'Second option' }] }]
+  const base = snapshot.jobs[0]
+  const localJob = { ...base, source: local, number: 2101, title: 'Local owner decision', status: 'Needs you' as const, decisions: decision }
+  const pairedJob = { ...base, source: paired, number: 2102, title: 'Paired owner decision', status: 'Needs you' as const, decisions: decision }
+  const staleJob = { ...base, source: stale, number: 2103, title: 'Stale owner decision', status: 'Needs you' as const, decisions: decision }
+  let sends = 0
+  let sentInput: { sourceKey: string; message: string } | null = null
+  const host = mockHost({
+    storage: { selectedSourceKeys: [local.key, paired.key, stale.key] },
+    requests: {
+      'overview.sources.list': () => ({ sources: [local, paired] }),
+      'overview.snapshot.refresh': () => ({ ...snapshot, jobs: [localJob, pairedJob, staleJob] }),
+      'overview.home-message.send': (input) => {
+        sends += 1
+        sentInput = input
+        return { status: 'sent' as const, target: null, requestId: 'fixture-request', message: 'Accepted by fixture.' }
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  await view.press({ text: 'Refresh' })
+
+  await view.press({ type: 'ListItem', text: /Local owner decision/ })
+  await view.press({ text: 'A. First option' })
+  assert.equal(view.valueOf({ label: 'Bot' }), local.key)
+  assert.equal(view.valueOf({ label: 'Message' }), 'Item #2101 — Local owner decision\nAnswer: A. First option')
+  await view.type({ label: 'Message' }, 'Existing local draft', { replace: true })
+  await view.press({ text: 'B. Second option' })
+  assert.equal(view.valueOf({ label: 'Message' }), 'Existing local draft\n\nItem #2101 — Local owner decision\nAnswer: B. Second option')
+  await view.press({ type: 'ListItem', text: /Local owner decision/ })
+
+  await view.press({ type: 'ListItem', text: /Paired owner decision/ })
+  await view.press({ text: 'B. Second option' })
+  assert.equal(view.valueOf({ label: 'Bot' }), paired.key)
+  assert.equal(view.valueOf({ label: 'Message' }), 'Item #2102 — Paired owner decision\nAnswer: B. Second option')
+  assert.equal(sends, 0)
+  await view.select({ label: 'Bot' }, local.key)
+  assert.equal(view.valueOf({ label: 'Message' }), 'Existing local draft\n\nItem #2101 — Local owner decision\nAnswer: B. Second option')
+  await view.select({ label: 'Bot' }, paired.key)
+  await view.press({ type: 'ListItem', text: /Paired owner decision/ })
+
+  await view.press({ type: 'ListItem', text: /Stale owner decision/ })
+  await view.press({ text: 'A. First option' })
+  assert.equal(view.valueOf({ label: 'Bot' }), paired.key)
+  assert.equal(view.valueOf({ label: 'Message' }), 'Item #2102 — Paired owner decision\nAnswer: B. Second option')
+  assert.ok(view.find({ text: /owner is unavailable/ }))
+  assert.equal(sends, 0)
+
+  await view.press({ text: 'Send' })
+  assert.equal(sends, 1)
+  assert.equal(sentInput?.sourceKey, paired.key)
+  assert.equal(sentInput?.message, 'Item #2102 — Paired owner decision\nAnswer: B. Second option')
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
 test('groups Items by a single Parent item UID on the child description', async () => {
   const base = { status: 'waiting', assignee: { name: 'Fixture' } }
   const older = { ...base, number: 1, uid: '00000000-0000-4000-8000-000000000001', title: 'Older Item', updatedAt: 1,
@@ -375,7 +457,7 @@ test('renders Home, Warnings and Settings without Message or Demo tabs', async (
   assert.equal(view.find({ text: 'Summary' }), null)
   assert.equal(view.find({ type: 'Button', text: 'Message' }), null)
   for (const viewName of ['Home', 'Warnings', 'Settings']) {
-    assert.equal(view.find({ type: 'Button', text: viewName })?.props.size, 'sm')
+    assert.equal(view.find({ type: 'Button', text: viewName })?.props.size, 'xs')
   }
   assert.equal(view.find({ type: 'Text', text: 'Choose bot' })?.props.size, 'sm')
   assert.equal(view.find({ type: 'Text', text: 'Message' })?.props.size, 'sm')
@@ -662,6 +744,46 @@ test('keeps partial-source status and diagnostics after removing stale presentat
   await view.unmount()
 })
 
+test('only marks a saved source unavailable after discovery completes', async () => {
+  let calls = 0
+  let complete!: (result: { sources: BotSource[] }) => void
+  let started!: () => void
+  const pending = new Promise<{ sources: BotSource[] }>((resolve) => { complete = resolve })
+  const requestStarted = new Promise<void>((resolve) => { started = resolve })
+  const host = mockHost({
+    requests: {
+      'overview.sources.list': () => {
+        calls += 1
+        if (calls === 1) return { sources: [] }
+        started()
+        return pending
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  await view.press({ type: 'Button', text: 'Settings' })
+  assert.ok(view.find({ text: 'Unavailable saved source' }))
+
+  const rechecking = view.press({ text: 'Discover again' })
+  await requestStarted
+  try {
+    for (let attempt = 0; attempt < 20 && !view.find({ text: 'Waiting for bot source discovery.' }); attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    assert.equal(view.find({ text: 'Unavailable saved source' }), null)
+    assert.ok(view.find({ text: 'Waiting for bot source discovery.' }))
+    assert.equal(view.find({ text: 'No additional eligible paired bot sources are available.' }), null)
+  } finally {
+    complete({ sources: [AVERY_SOURCE] })
+    await rechecking
+  }
+
+  assert.ok(view.find({ text: AVERY_SOURCE.botName }))
+  assert.equal(view.find({ text: 'Unavailable saved source' }), null)
+  assert.deepEqual(view.persisted.storage.selectedSourceKeys, [AVERY_SOURCE.key])
+  await view.unmount()
+})
+
 test('Settings persists an explicit second source without querying its Items during discovery', async () => {
   const casey: BotSource = {
     key: '90000000-0000-4000-8000-000000000002::90000000-0000-4000-8000-000000000003',
@@ -698,7 +820,8 @@ test('Settings persists an explicit second source without querying its Items dur
   await view.press({ type: 'Button', text: 'Settings' })
   assert.ok(view.find({ text: /Casey \u2014 Bug investigation/ }))
   assert.ok(view.find({ text: /Blair \u2014 Chief Of Staff/ }))
-  assert.ok(view.find({ text: /^Local · 90000000-0000-4000-8000-000000000001$/ }))
+  assert.ok(view.find({ text: /^Local$/ }))
+  assert.equal(view.find({ text: /90000000-0000-4000-8000-000000000001/ }), null)
   assert.equal(refreshRequests, 0)
   await view.press({ text: 'Add' })
   assert.deepEqual(view.persisted.storage.selectedSourceKeys, [AVERY_SOURCE.key, casey.key])

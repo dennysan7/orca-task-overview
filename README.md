@@ -24,7 +24,7 @@ All three examples use fictional bots and Items.
 2. In the sidebar, open **Settings** and add the local or paired bots you want to follow.
 3. Return to **Home**. Expand an Item to see its status details, any current decision prompts, and its original chat title when Orca supplies one.
 
-Home refreshes while visible. Select **Refresh** to fetch current data immediately. **Warnings** shows problems from the same refresh. The Home Chat composer sends only when you press **Send** with a selected recipient. Decision previews are read-only.
+Home refreshes while visible. Select **Refresh** to fetch current data immediately. **Warnings** shows problems from the same refresh. The Home Chat composer sends only when you press **Send** with a selected recipient. Selecting a decision option prepares a draft for the selected Item owner. Review the draft and press **Send** when ready. Home, Warnings, and Settings stay visible in one row as the sidebar narrows. Settings waits for source discovery to finish before marking a saved pairing unavailable.
 
 ## Group a child Item under its parent
 

@@ -16,7 +16,6 @@ import {
   set,
   Spinner,
   Stack,
-  Toolbar,
   Text,
   Textarea,
   update
@@ -68,7 +67,7 @@ const messageSources = derived(() => {
     .sort((left, right) => left.botName.localeCompare(right.botName, 'en', { sensitivity: 'base' })
       || left.label.localeCompare(right.label, 'en') || left.key.localeCompare(right.key, 'en'))
 })
-const messageBody = atom('')
+const messageDrafts = atom<Record<string, string>>({})
 const messageUi = atom<{
   state: 'idle' | 'sending' | 'sent' | 'error' | 'unknown'
   message: string
@@ -104,9 +103,6 @@ async function loadSources() {
     const targets = read(messageSources)
     if (targetKey === null && targets.length > 0) {
       set(messageSourceKey, targets[0].key)
-    } else if (targetKey && !selectedKeys.includes(targetKey)) {
-      set(messageSourceKey, '')
-      set(messageUi, { state: 'idle', message: '' })
     }
     set(sourcesUi, { state: 'success', message: `${response.sources.length} eligible bot sources available.` })
   } catch {
@@ -185,10 +181,39 @@ function activityLine(job: JobSnapshot): { label: string; text: string } {
   return { label: 'Activity', text: 'No matching recent activity.' }
 }
 
+function decisionDraft(job: JobSnapshot, option: number, label: string): string {
+  return `Item #${job.number} — ${job.title}\nAnswer: ${String.fromCharCode(65 + option)}. ${label}`
+}
+
+function prepareDecisionDraft(job: JobSnapshot, option: number, label: string) {
+  const state = read(messageUi).state
+  if (state === 'sending' || state === 'unknown') return
+  const sourceKey = job.source?.key
+  const source = sourceKey ? read(messageSources).find((candidate) => candidate.key === sourceKey) : undefined
+  if (!source) {
+    set(messageUi, {
+      state: 'error',
+      message: 'The Item owner is unavailable in the selected bot/runtime sources. The existing draft was not changed.'
+    })
+    return
+  }
+
+  const nextDraft = decisionDraft(job, option, label)
+  const drafts = read(messageDrafts)
+  const existing = drafts[source.key] ?? ''
+  set(messageDrafts, {
+    ...drafts,
+    [source.key]: existing.trim().length > 0 ? `${existing}\n\n${nextDraft}` : nextDraft
+  })
+  set(messageSourceKey, source.key)
+  set(messageUi, { state: 'idle', message: '' })
+}
+
 function ItemDetails({ job }: { job: JobSnapshot }) {
   const size = read(typographySize)
   const activity = activityLine(job)
   const decisions = job.status === 'Needs you' ? job.decisions ?? [] : []
+  const messageState = read(messageUi).state
   return (
     <Stack gap="xs">
       {decisions.length ? decisions.map((decision, index) => (
@@ -199,7 +224,14 @@ function ItemDetails({ job }: { job: JobSnapshot }) {
           {decision.replies.map((reply, option) => (
             <Box key={option} paddingX="sm">
               <Stack gap="none">
-                <Text size={size} weight="medium">{`${String.fromCharCode(65 + option)}. ${reply.label}`}</Text>
+                <Button
+                  size={size}
+                  variant="ghost"
+                  disabled={messageState === 'sending' || messageState === 'unknown'}
+                  onPress={() => prepareDecisionDraft(job, option, reply.label)}
+                >
+                  {`${String.fromCharCode(65 + option)}. ${reply.label}`}
+                </Button>
                 {reply.recommended && <Text size={size} weight="medium">Recommended</Text>}
                 {reply.detail && <Text size={size} muted>{reply.detail}</Text>}
               </Stack>
@@ -267,13 +299,14 @@ function NestedItem({ branch }: { branch: ItemBranch }) {
 }
 
 function resetMessageComposer() {
-  set(messageBody, '')
+  const sourceKey = read(messageSourceKey)
+  if (sourceKey) set(messageDrafts, { ...read(messageDrafts), [sourceKey]: '' })
   set(messageUi, { state: 'idle', message: '' })
 }
 
 async function sendHomeMessage() {
   const sourceKey = read(messageSourceKey)
-  const body = read(messageBody)
+  const body = sourceKey ? read(messageDrafts)[sourceKey] ?? '' : ''
   if (!sourceKey || !read(messageSources).some((source) => source.key === sourceKey) || body.trim().length === 0) return
   const operationId = `job-progress:${Date.now()}:${++messageOperationCounter}`
   set(messageUi, { state: 'sending', message: 'Resolving the exact owner Home Chat...' })
@@ -286,7 +319,7 @@ async function sendHomeMessage() {
     if (!panelMounted) return
     set(messageUi, { state: result.status, message: result.message })
     if (result.status === 'sent' || result.status === 'unknown') {
-      set(messageBody, '')
+      set(messageDrafts, { ...read(messageDrafts), [sourceKey]: '' })
     }
   } catch {
     if (!panelMounted) return
@@ -298,7 +331,7 @@ function HomeComposer() {
   const size = read(typographySize)
   const sources = read(messageSources)
   const sourceKey = read(messageSourceKey) ?? ''
-  const body = read(messageBody)
+  const body = read(messageDrafts)[sourceKey] ?? ''
   const ui = read(messageUi)
   const source = sources.find((candidate) => candidate.key === sourceKey)
   const sending = ui.state === 'sending'
@@ -346,7 +379,7 @@ function HomeComposer() {
               value={body}
               disabled={!source || sending || blockedAfterUnknown}
               onChange={(value) => {
-                set(messageBody, value)
+                set(messageDrafts, { ...read(messageDrafts), [sourceKey]: value })
                 if (read(messageUi).state !== 'idle') set(messageUi, { state: 'idle', message: '' })
               }}
             />
@@ -450,10 +483,39 @@ function removeSource(key: string) {
   const current = normalizeSourceKeys(read(selectedSourceKeys))
   const next = current.filter((entry) => entry !== key)
   set(selectedSourceKeys, next)
-  if (read(messageSourceKey) === key) {
-    set(messageSourceKey, next.length === 0 ? null : '')
-    set(messageUi, { state: 'idle', message: '' })
-  }
+}
+
+function SourceSelectionCard({
+  botName,
+  hostname,
+  action,
+  disabled,
+  background,
+  onPress
+}: {
+  botName: string
+  hostname: string
+  action: 'Add' | 'Remove'
+  disabled?: boolean
+  background?: 'card'
+  onPress: () => void
+}) {
+  const size = read(typographySize)
+  return (
+    <Box padding="sm" border radius="md" background={background}>
+      <Box direction="row" gap="sm" align="start">
+        <Box grow minWidth={0}>
+          <Stack gap="xs">
+            <Box minWidth={0}><Text weight="semibold" truncate>{botName}</Text></Box>
+            <Box minWidth={0}><Text muted size={size} truncate>{hostname}</Text></Box>
+          </Stack>
+        </Box>
+        <Box shrink={false}>
+          <Button size={size} disabled={disabled} onPress={onPress}>{action}</Button>
+        </Box>
+      </Box>
+    </Box>
+  )
 }
 
 function SettingsView() {
@@ -463,6 +525,12 @@ function SettingsView() {
   const selectedKeys = normalizeSourceKeys(read(selectedSourceKeys))
   const byKey = new Map(sources.map((source) => [source.key, source]))
   const unselected = sources.filter((source) => !selectedKeys.includes(source.key))
+  const discoveryComplete = ui.state === 'success'
+  const missingSourceDetail = discoveryComplete
+    ? 'The saved bot/runtime pairing was not found.'
+    : ui.state === 'error'
+      ? 'Run discovery again to check this saved pairing.'
+      : 'Waiting for bot source discovery.'
 
   return (
     <Stack gap="md">
@@ -473,9 +541,11 @@ function SettingsView() {
         onChange={(value) => set(preferredFontSize, isCompactFont(value) ? '12' : DEFAULT_FONT_SIZE)}
       />
       <Callout tone="neutral" icon="info" title="Explicit bot sources">
-        <Text size={size}>
-          Settings lists local and paired bots from Orca read-only discovery. Adding a source saves its exact bot and runtime identity; Items are read only when Home refreshes.
-        </Text>
+        <Stack gap="none">
+          <Text size={size} truncate>Local and paired bot sources.</Text>
+          <Text size={size} truncate>Saves the exact bot and runtime identity.</Text>
+          <Text size={size} truncate>Items load only when Home refreshes.</Text>
+        </Stack>
       </Callout>
 
       <Row gap="sm" align="center" wrap>
@@ -489,36 +559,31 @@ function SettingsView() {
         {selectedKeys.map((key) => {
           const source = byKey.get(key)
           return (
-            <Box key={key} padding="sm" border radius="md" background="card">
-              <Row justify="between" gap="sm" align="center" wrap>
-                <Stack gap="xs">
-                  <Text weight="semibold">{source?.botName ?? 'Unavailable saved source'}</Text>
-                  <Text muted size={size}>
-                    {source ? `${source.environment} · ${source.botId}` : 'The authoritative bot/runtime pairing was not returned by the latest discovery.'}
-                  </Text>
-                </Stack>
-                <Button size={size} onPress={() => removeSource(key)}>Remove</Button>
-              </Row>
-            </Box>
+            <SourceSelectionCard
+              key={key}
+              botName={source?.botName ?? (discoveryComplete ? 'Unavailable saved source' : 'Saved source')}
+              hostname={source?.environment ?? missingSourceDetail}
+              action="Remove"
+              background="card"
+              onPress={() => removeSource(key)}
+            />
           )
         })}
       </Stack>
 
       <Text size={size} weight="semibold">Available sources</Text>
       {unselected.length === 0 ? (
-        <Text muted size={size}>No additional eligible paired bot sources are available.</Text>
+        discoveryComplete && <Text muted size={size}>No additional eligible paired bot sources are available.</Text>
       ) : (
         <Stack gap="sm">
           {unselected.map((source) => (
-            <Box key={source.key} padding="sm" border radius="md">
-              <Row justify="between" gap="sm" align="center" wrap>
-                <Stack gap="xs">
-                  <Text weight="semibold">{source.botName}</Text>
-                  <Text muted size={size}>{source.environment} · {source.botId}</Text>
-                </Stack>
-                <Button size={size} onPress={() => addSource(source.key)}>Add</Button>
-              </Row>
-            </Box>
+            <SourceSelectionCard
+              key={source.key}
+              botName={source.botName}
+              hostname={source.environment}
+              action="Add"
+              onPress={() => addSource(source.key)}
+            />
           ))}
         </Stack>
       )}
@@ -526,23 +591,31 @@ function SettingsView() {
   )
 }
 
+const panelViews = [
+  { value: 'home', label: 'Home' },
+  { value: 'warnings', label: 'Warnings' },
+  { value: 'settings', label: 'Settings' }
+] as const
+
 export default function Panel() {
-  const size = read(typographySize)
   const tab = read(activeTab)
   const visible = panelVisible ? read(panelVisible) : false
   const autoRefreshActive = visible && tab === 'home'
   autoRefresh?.sync(autoRefreshActive && read(selectedSourceKeys).length > 0)
-
   return (
     <Stack gap="sm">
-      <Toolbar label="Task Overview views" gap="xs">
-        <Button size={size} icon="database" variant={tab === 'home' ? 'outline' : 'ghost'}
-          onPress={() => set(activeTab, 'home')}>Home</Button>
-        <Button size={size} icon="warning" variant={tab === 'warnings' ? 'outline' : 'ghost'}
-          onPress={() => set(activeTab, 'warnings')}>Warnings</Button>
-        <Button size={size} icon="settings" variant={tab === 'settings' ? 'outline' : 'ghost'}
-          onPress={() => set(activeTab, 'settings')}>Settings</Button>
-      </Toolbar>
+      <Box direction="row" align="center" gap="xs" wrap={false}>
+        {panelViews.map(({ value, label }) => (
+          <Button
+            key={value}
+            size="xs"
+            variant={tab === value ? 'outline' : 'ghost'}
+            onPress={() => set(activeTab, value)}
+          >
+            {label}
+          </Button>
+        ))}
+      </Box>
       {tab === 'home' && <HomeView />}
       {tab === 'warnings' && <WarningsView />}
       {tab === 'settings' && <SettingsView />}
