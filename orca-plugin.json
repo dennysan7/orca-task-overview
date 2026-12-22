@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "task-overview",
   "name": "Task Overview",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "license": "MIT",
   "description": "Review Items and work across selected Orca bots in a sidebar or workspace tab.",
   "engines": {
@@ -44,5 +44,22 @@
       }
     ]
   },
+  "screenshots": [
+    {
+      "path": "docs/task-overview-example.png",
+      "alt": "The Task Overview Home tab with a Home Chat composer and example Items grouped by status",
+      "caption": "Review Items from selected Orca bots in one panel."
+    },
+    {
+      "path": "docs/task-overview-detail.png",
+      "alt": "An expanded Task Overview Item showing a question, two reply options, and the originating chat",
+      "caption": "Open an Item to review its question and suggested replies."
+    },
+    {
+      "path": "docs/task-overview-sources.png",
+      "alt": "Task Overview Settings showing font size, discovery, and three selected bot sources with their environment names",
+      "caption": "Select local and paired bots. Selections persist across runtime restarts."
+    }
+  ],
   "repository": "https://github.com/dennysan7/orca-task-overview"
 }
