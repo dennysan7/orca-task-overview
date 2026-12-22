@@ -1,3 +1,4 @@
+import { pairingSourceKey } from './source-selection'
 import { assert, hostError, mockHost as createHost, mount as mountPanel, test } from 'orca/testing'
 import type { MountOptions } from 'orca/testing'
 import { buildSnapshot } from './snapshot-builder'
@@ -403,7 +404,12 @@ test('restores the last successful snapshot and timestamp after Home is reopened
   const title = 'Item from the last successful refresh'
   const next = { ...snapshot, capturedAt, jobs: [{ ...snapshot.jobs[0], title }] }
   const view = await mount(panel, {
-    host: mockHost({ requests: { 'overview.snapshot.refresh': () => next } })
+    host: mockHost({
+      requests: {
+        'overview.sources.list': () => ({ sources: [AVERY_SOURCE] }),
+        'overview.snapshot.refresh': () => next
+      }
+    })
   })
   assert.ok(view.find({ text: 'Last refresh: Not yet' }))
   await view.press({ text: 'Refresh' })
@@ -412,7 +418,10 @@ test('restores the last successful snapshot and timestamp after Home is reopened
 
   const reopened = await mount(panel, {
     persisted,
-    host: mockHost({ requests: { 'overview.snapshot.refresh': () => { throw hostError('refresh_failed', 'Fixture refresh failed') } } })
+    host: mockHost({
+      storage: { selectedSourceKeys: persisted.storage.selectedSourceKeys },
+      requests: { 'overview.snapshot.refresh': () => { throw hostError('refresh_failed', 'Fixture refresh failed') } }
+    })
   })
   assert.ok(reopened.find({ text: title }))
   assert.equal(reopened.find({ type: 'RelativeTime' })?.props.at, capturedAt)
@@ -583,7 +592,7 @@ test('Home picker follows Selected sources and clears a removed target without c
   await view.type({ label: 'Message' }, 'Keep this unsent draft', { replace: true })
   await view.press({ type: 'Button', text: 'Settings' })
   await view.press({ text: 'Add' })
-  assert.deepEqual(view.persisted.storage.selectedSourceKeys, [blair.key, AVERY_SOURCE.key])
+  assert.deepEqual(view.persisted.storage.selectedSourceKeys, [pairingSourceKey(blair), pairingSourceKey(AVERY_SOURCE)])
   await view.press({ type: 'Button', text: 'Home' })
   assert.deepEqual(
     view.find({ label: 'Bot' })?.props.options.map((option: { value: string }) => option.value),
@@ -591,7 +600,7 @@ test('Home picker follows Selected sources and clears a removed target without c
   )
   await view.press({ type: 'Button', text: 'Settings' })
   await view.press({ text: 'Remove' })
-  assert.deepEqual(view.persisted.storage.selectedSourceKeys, [AVERY_SOURCE.key])
+  assert.deepEqual(view.persisted.storage.selectedSourceKeys, [pairingSourceKey(AVERY_SOURCE)])
   await view.press({ type: 'Button', text: 'Home' })
   assert.equal(view.valueOf({ label: 'Bot' }), '')
   assert.equal(view.find({ label: 'Message' })?.props.value, 'Keep this unsent draft')
@@ -780,7 +789,7 @@ test('only marks a saved source unavailable after discovery completes', async ()
 
   assert.ok(view.find({ text: AVERY_SOURCE.botName }))
   assert.equal(view.find({ text: 'Unavailable saved source' }), null)
-  assert.deepEqual(view.persisted.storage.selectedSourceKeys, [AVERY_SOURCE.key])
+  assert.deepEqual(view.persisted.storage.selectedSourceKeys, [pairingSourceKey(AVERY_SOURCE)])
   await view.unmount()
 })
 
@@ -824,12 +833,12 @@ test('Settings persists an explicit second source without querying its Items dur
   assert.equal(view.find({ text: /90000000-0000-4000-8000-000000000001/ }), null)
   assert.equal(refreshRequests, 0)
   await view.press({ text: 'Add' })
-  assert.deepEqual(view.persisted.storage.selectedSourceKeys, [AVERY_SOURCE.key, casey.key])
+  assert.deepEqual(view.persisted.storage.selectedSourceKeys, [pairingSourceKey(AVERY_SOURCE), pairingSourceKey(casey)])
   assert.equal(refreshRequests, 0)
 
   await view.press({ type: 'Button', text: 'Home' })
   await view.press({ text: 'Refresh' })
-  assert.deepEqual(refreshInput, { sourceKeys: [AVERY_SOURCE.key, casey.key] })
+  assert.deepEqual(refreshInput, { sourceKeys: [pairingSourceKey(AVERY_SOURCE), pairingSourceKey(casey)] })
   await view.unmount()
 })
 
@@ -865,13 +874,13 @@ test('Settings adds a ninth source and persists the full discovered 21-bot fixtu
   await view.press({ text: 'Add' })
   assert.equal(view.persisted.storage.selectedSourceKeys.length, 9)
   for (let index = 9; index < fleet.length; index += 1) await view.press({ text: 'Add' })
-  assert.deepEqual(view.persisted.storage.selectedSourceKeys, fleet.map((source) => source.key))
+  assert.deepEqual(view.persisted.storage.selectedSourceKeys, fleet.map(pairingSourceKey))
   assert.equal(refreshRequests, 0)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
 
-test('migrates a saved environment-name key to the immutable runtime identity', async () => {
+test('migrates a saved environment-name key to the verified pairing identity', async () => {
   const legacyKey = `${AVERY_SOURCE.environment}::${AVERY_SOURCE.botId}`
   const host = mockHost({
     storage: { selectedSourceKeys: [legacyKey] },
@@ -879,6 +888,47 @@ test('migrates a saved environment-name key to the immutable runtime identity', 
   })
   const view = await mount(panel, { host })
 
-  assert.deepEqual(view.persisted.storage.selectedSourceKeys, [AVERY_SOURCE.key])
+  assert.deepEqual(view.persisted.storage.selectedSourceKeys, [pairingSourceKey(AVERY_SOURCE)])
   await view.unmount()
+})
+
+test('keeps the same selected pairing and composer target when its runtime restarts', async () => {
+  const before = AVERY_SOURCE
+  const runtimeId = '88888888-8888-4888-8888-888888888888'
+  const after = { ...before, runtimeId, key: `${runtimeId}::${before.botId}` }
+  const neighbor = { ...after, selector: 'another-pairing', environment: 'Another pairing' }
+  const binding = pairingSourceKey(before)
+  const requested: (readonly string[])[] = []
+  const host = mockHost({
+    storage: { selectedSourceKeys: [before.key], homeChatSourceKey: before.key },
+    requests: {
+      'overview.sources.list': () => ({ sources: [before] }),
+      'overview.snapshot.refresh': (input) => {
+        requested.push(input.sourceKeys)
+        return {
+          ...snapshot,
+          sources: [{ source: after, status: 'ok', message: 'Source ready', itemCount: 1 }]
+        }
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  assert.deepEqual(view.persisted.storage.selectedSourceKeys, [binding])
+  await view.type({ label: 'Message' }, 'Unsent draft', { replace: true })
+  await view.press({ text: 'Refresh' })
+  assert.deepEqual(requested, [[binding]])
+  assert.equal(view.valueOf({ label: 'Bot' }), after.key)
+  assert.equal(view.valueOf({ label: 'Message' }), 'Unsent draft')
+  await view.unmount()
+
+  const other = await mount(panel, {
+    host: mockHost({
+      storage: { selectedSourceKeys: [binding] },
+      requests: { 'overview.sources.list': () => ({ sources: [neighbor] }) }
+    })
+  })
+  await other.press({ type: 'Button', text: 'Settings' })
+  assert.ok(other.find({ text: 'Unavailable saved source' }))
+  assert.deepEqual(other.persisted.storage.selectedSourceKeys, [binding])
+  await other.unmount()
 })

@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "task-overview",
   "name": "Task Overview",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "license": "MIT",
   "description": "Review Items and work across selected Orca bots in a sidebar or workspace tab.",
   "engines": {
@@ -44,6 +44,5 @@
       }
     ]
   },
-  "publisher": "dennysan7",
   "repository": "https://github.com/dennysan7/orca-task-overview"
 }

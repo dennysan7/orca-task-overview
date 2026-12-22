@@ -1,3 +1,4 @@
+import { pairingSourceKey } from './source-selection'
 import { assert, test } from 'orca/testing'
 import type { BotSource } from './model'
 import {
@@ -465,4 +466,49 @@ test('keeps successful selected sources visible when another selected source fai
   assert.equal(result.jobs[0].source?.key, CASEY.key)
   assert.equal(result.sources?.filter((source) => source.status === 'error').length, 1)
   assert.ok(result.warnings.some((warning) => warning.includes('Avery')))
+})
+
+test('refreshes and sends on the new runtime only for the same paired bot', async () => {
+  const runtimeId = '77777777-7777-4777-8777-777777777777'
+  const after = { ...CASEY, runtimeId, key: `${runtimeId}::${CASEY.botId}` }
+  const restarted = {
+    ...environments,
+    result: {
+      environments: environments.result.environments.map((environment) =>
+        environment.id === after.selector ? { ...environment, runtimeId } : environment
+      )
+    }
+  }
+  const sends: (readonly string[])[] = []
+  const readRunner = async (args: readonly string[]) => {
+    if (args[0] === 'environment') return restarted
+    if (args[1] === 'list') return discovery
+    if (args[1] === 'item') return items(after, 42)
+    if (args[1] === 'work') return work
+    if (args[1] === 'chats') return chats(BLAIR_HOME)
+    return shown(BLAIR_HOME)
+  }
+  const sendRunner = async (args: readonly string[]) => {
+    sends.push(args)
+    return accepted(BLAIR_HOME)
+  }
+  const { signal } = new AbortController()
+  const selection = [pairingSourceKey(CASEY)]
+  const refreshed = await refreshSelected({ sourceKeys: selection }, signal, readRunner)
+  assert.equal(refreshed.jobs[0]?.source?.key, after.key)
+
+  const stale = await sendHomeMessage(
+    { sourceKey: CASEY.key, message: 'Old runtime', operationId: 'operation-restart-old' },
+    selection, signal, readRunner, sendRunner
+  )
+  assert.equal(stale.status, 'error')
+  assert.deepEqual(sends, [])
+
+  const current = await sendHomeMessage(
+    { sourceKey: after.key, message: 'Current runtime', operationId: 'operation-restart-new' },
+    selection, signal, readRunner, sendRunner
+  )
+  assert.equal(current.status, 'sent')
+  assert.equal(current.target?.source.key, after.key)
+  assert.deepEqual(sends, [agentSendArgs(after, BLAIR_HOME, 'Current runtime')])
 })

@@ -59,7 +59,7 @@ Requires Orca 1.4.316 or later. Install from the plugin folder using Orca's plug
 
 ## Data and access
 
-- The initial bot selection is empty. Discovery reads the local and paired bot roster through Orca. Refresh reads Items and work only for the sources you select.
+- The initial bot selection is empty. Discovery reads the local and paired bot roster through Orca. Refresh reads Items and work only for the sources you select. Task Overview keeps the bot selected when its runtime UUID changes on the same Orca pairing.
 - The plugin stores selection, display preferences, the last Home Chat selection and the last sidebar refresh locally. The workspace tab file contains no Item data.
 - The worker uses fixed Orca CLI commands. It checks the selected bot and runtime before sending and verifies the destination is that bot's owner Home Chat. It never retries an ambiguous send automatically.
 - The plugin has no analytics, telemetry, or external service of its own.

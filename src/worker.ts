@@ -1,3 +1,4 @@
+import { sourceIndex } from './source-selection'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
@@ -337,7 +338,8 @@ export async function sendHomeMessage(
       )
       const source = exactSource(sources, request.sourceKey)
       const persistedKeys = persistedSelection(persistedSelectedSourceKeys)
-      if (!persistedKeys.includes(source.key) && !persistedKeys.includes(`${source.environment}::${source.botId}`)) {
+      const byKey = sourceIndex(sources)
+      if (!persistedKeys.some((key) => byKey.get(key)?.key === source.key)) {
         throw new Error('The selected bot is no longer included in Settings > Selected sources.')
       }
       target = await resolveHomeTarget(source, signal, readRunner)
@@ -447,11 +449,7 @@ export async function refreshSelected(
     await runner(DISCOVERY_ARGS, signal),
     await runner(ENVIRONMENT_ARGS, signal)
   )
-  const byKey = new Map<string, BotSource>()
-  for (const source of sources) {
-    byKey.set(source.key, source)
-    byKey.set(`${source.environment}::${source.botId}`, source)
-  }
+  const byKey = sourceIndex(sources)
   const successful: ProgressSnapshot[] = []
   const results: SourceRefreshResult[] = []
   const closedJobs: JobSnapshot[] = []

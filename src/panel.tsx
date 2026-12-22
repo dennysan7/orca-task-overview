@@ -1,3 +1,4 @@
+import { pairingSourceKey, sourceIndex } from './source-selection'
 import {
   atom,
   Badge,
@@ -61,9 +62,12 @@ const refreshUi = atom<RefreshUi>({
 })
 const messageSourceKey = atom<string | null>('homeChatSourceKey', null, { persist: 'storage' })
 const messageSources = derived(() => {
-  const selectedKeys = normalizeSourceKeys(read(selectedSourceKeys))
-  return read(availableSources)
-    .filter((source) => selectedKeys.includes(source.key))
+  const byKey = sourceIndex(read(availableSources))
+  const selected = normalizeSourceKeys(read(selectedSourceKeys)).flatMap((key) => {
+    const source = byKey.get(key)
+    return source ? [source] : []
+  })
+  return [...new Map(selected.map((source) => [source.key, source])).values()]
     .sort((left, right) => left.botName.localeCompare(right.botName, 'en', { sensitivity: 'base' })
       || left.label.localeCompare(right.label, 'en') || left.key.localeCompare(right.key, 'en'))
 })
@@ -85,10 +89,43 @@ function normalizeSourceKeys(value: readonly string[]): string[] {
   return unique
 }
 
-function migrateSourceKeys(keys: readonly string[], sources: readonly BotSource[]): string[] {
-  const byCurrent = new Map(sources.map((source) => [source.key, source.key]))
-  const byLegacy = new Map(sources.map((source) => [`${source.environment}::${source.botId}`, source.key]))
-  return normalizeSourceKeys(keys.map((key) => byCurrent.get(key) ?? byLegacy.get(key) ?? key))
+function reconcileSources(sources: readonly BotSource[]) {
+  const previous = read(availableSources)
+  const cached = read(savedRefresh)
+  const saved = cached?.snapshot
+  const known = [...previous]
+  for (const entry of saved?.sources ?? []) if (entry.source) known.push(entry.source)
+  for (const job of saved?.jobs ?? []) if (job.source) known.push(job.source)
+  const historical = sourceIndex(known)
+  const current = sourceIndex(sources)
+  const toBinding = (key: string) => {
+    const source = historical.get(key) ?? current.get(key)
+    return source ? pairingSourceKey(source) : key
+  }
+  const oldKeys = normalizeSourceKeys(read(selectedSourceKeys))
+  const selectedKeys = normalizeSourceKeys(oldKeys.map(toBinding))
+  set(availableSources, sources)
+  if (selectedKeys.join('\0') !== oldKeys.join('\0')) set(selectedSourceKeys, selectedKeys)
+
+  if (cached) {
+    const cachedKeys = normalizeSourceKeys(cached.sourceKeys.map(toBinding))
+    if (cachedKeys.join('\0') !== cached.sourceKeys.join('\0')) {
+      set(savedRefresh, { sourceKeys: cachedKeys, snapshot: cached.snapshot })
+    }
+  }
+
+  const target = read(messageSourceKey)
+  const targets = read(messageSources)
+  if (target === null && targets.length > 0) {
+    set(messageSourceKey, pairingSourceKey(targets[0]))
+  } else if (target) {
+    const binding = toBinding(target)
+    if (binding !== target) {
+      const drafts = read(messageDrafts)
+      if (drafts[target] && !drafts[binding]) set(messageDrafts, { ...drafts, [binding]: drafts[target] })
+      set(messageSourceKey, binding)
+    }
+  }
 }
 
 async function loadSources() {
@@ -96,14 +133,7 @@ async function loadSources() {
   try {
     const response = await plugin.request('overview.sources.list', {}, { timeoutMs: 30_000, signal: panelSignal })
     if (!panelMounted) return
-    const selectedKeys = migrateSourceKeys(read(selectedSourceKeys), response.sources)
-    set(availableSources, response.sources)
-    set(selectedSourceKeys, selectedKeys)
-    const targetKey = read(messageSourceKey)
-    const targets = read(messageSources)
-    if (targetKey === null && targets.length > 0) {
-      set(messageSourceKey, targets[0].key)
-    }
+    reconcileSources(response.sources)
     set(sourcesUi, { state: 'success', message: `${response.sources.length} eligible bot sources available.` })
   } catch {
     if (!panelMounted) return
@@ -129,7 +159,14 @@ async function fetchSnapshot(reason: RefreshReason): Promise<boolean> {
   try {
     const next = await plugin.request('overview.snapshot.refresh', { sourceKeys }, { timeoutMs: 60_000, signal })
     if (!panelMounted || signal?.aborted) return false
-    set(savedRefresh, { sourceKeys, snapshot: next })
+    const sameSelection = sourceKeys.join('\0') === normalizeSourceKeys(read(selectedSourceKeys)).join('\0')
+    const refreshed = (next.sources ?? []).flatMap((entry) => entry.source ? [entry.source] : [])
+    if (refreshed.length > 0) {
+      const bindings = new Set(refreshed.map(pairingSourceKey))
+      const unchanged = read(availableSources).filter((source) => !bindings.has(pairingSourceKey(source)))
+      reconcileSources([...unchanged, ...refreshed])
+    }
+    if (sameSelection) set(savedRefresh, { sourceKeys: normalizeSourceKeys(read(selectedSourceKeys)), snapshot: next })
     set(refreshUi, {
       state: 'success',
       message: `${label} completed at ${new Date(next.capturedAt).toISOString()}.`
@@ -200,12 +237,13 @@ function prepareDecisionDraft(job: JobSnapshot, option: number, label: string) {
 
   const nextDraft = decisionDraft(job, option, label)
   const drafts = read(messageDrafts)
-  const existing = drafts[source.key] ?? ''
+  const binding = pairingSourceKey(source)
+  const existing = drafts[binding] ?? ''
   set(messageDrafts, {
     ...drafts,
-    [source.key]: existing.trim().length > 0 ? `${existing}\n\n${nextDraft}` : nextDraft
+    [binding]: existing.trim().length > 0 ? `${existing}\n\n${nextDraft}` : nextDraft
   })
-  set(messageSourceKey, source.key)
+  set(messageSourceKey, binding)
   set(messageUi, { state: 'idle', message: '' })
 }
 
@@ -307,13 +345,14 @@ function resetMessageComposer() {
 async function sendHomeMessage() {
   const sourceKey = read(messageSourceKey)
   const body = sourceKey ? read(messageDrafts)[sourceKey] ?? '' : ''
-  if (!sourceKey || !read(messageSources).some((source) => source.key === sourceKey) || body.trim().length === 0) return
+  const source = sourceKey ? sourceIndex(read(messageSources)).get(sourceKey) : undefined
+  if (!sourceKey || !source || body.trim().length === 0) return
   const operationId = `job-progress:${Date.now()}:${++messageOperationCounter}`
   set(messageUi, { state: 'sending', message: 'Resolving the exact owner Home Chat...' })
   try {
     const result = await plugin.request(
       'overview.home-message.send',
-      { sourceKey, message: body, operationId },
+      { sourceKey: source.key, message: body, operationId },
       { timeoutMs: 60_000, signal: panelSignal }
     )
     if (!panelMounted) return
@@ -333,7 +372,7 @@ function HomeComposer() {
   const sourceKey = read(messageSourceKey) ?? ''
   const body = read(messageDrafts)[sourceKey] ?? ''
   const ui = read(messageUi)
-  const source = sources.find((candidate) => candidate.key === sourceKey)
+  const source = sourceIndex(sources).get(sourceKey)
   const sending = ui.state === 'sending'
   const blockedAfterUnknown = ui.state === 'unknown'
 
@@ -354,7 +393,8 @@ function HomeComposer() {
               }))}
               disabled={sending || blockedAfterUnknown}
               onChange={(value) => {
-                set(messageSourceKey, value)
+                const target = sourceIndex(sources).get(value)
+                if (target) set(messageSourceKey, pairingSourceKey(target))
                 set(messageUi, { state: 'idle', message: '' })
               }}
             />
@@ -476,7 +516,7 @@ function addSource(key: string) {
   if (current.includes(key)) return
   set(selectedSourceKeys, [...current, key])
   const first = read(messageSources)[0]
-  if (read(messageSourceKey) === null && first) set(messageSourceKey, first.key)
+  if (read(messageSourceKey) === null && first) set(messageSourceKey, pairingSourceKey(first))
 }
 
 function removeSource(key: string) {
@@ -523,8 +563,9 @@ function SettingsView() {
   const sources = read(availableSources)
   const ui = read(sourcesUi)
   const selectedKeys = normalizeSourceKeys(read(selectedSourceKeys))
-  const byKey = new Map(sources.map((source) => [source.key, source]))
-  const unselected = sources.filter((source) => !selectedKeys.includes(source.key))
+  const byKey = sourceIndex(sources)
+  const selected = new Set(selectedKeys.map((key) => byKey.get(key)))
+  const unselected = sources.filter((source) => !selected.has(source) && byKey.get(pairingSourceKey(source)) === source)
   const discoveryComplete = ui.state === 'success'
   const missingSourceDetail = discoveryComplete
     ? 'The saved bot/runtime pairing was not found.'
@@ -543,7 +584,7 @@ function SettingsView() {
       <Callout tone="neutral" icon="info" title="Explicit bot sources">
         <Stack gap="none">
           <Text size={size} truncate>Local and paired bot sources.</Text>
-          <Text size={size} truncate>Saves the exact bot and runtime identity.</Text>
+          <Text size={size} truncate>Keeps the same bot selected across runtime restarts.</Text>
           <Text size={size} truncate>Items load only when Home refreshes.</Text>
         </Stack>
       </Callout>
@@ -582,7 +623,7 @@ function SettingsView() {
               botName={source.botName}
               hostname={source.environment}
               action="Add"
-              onPress={() => addSource(source.key)}
+              onPress={() => addSource(pairingSourceKey(source))}
             />
           ))}
         </Stack>
