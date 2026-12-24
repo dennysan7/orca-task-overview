@@ -17,16 +17,17 @@ import {
   set,
   Spinner,
   Stack,
+  storage,
   Text,
   Textarea,
   update
 } from 'orca'
 import type { PanelContext, ReadonlyAtom } from 'orca'
-import { AutoRefreshController, systemAutoRefreshClock, type RefreshReason } from './auto-refresh'
+import { AutoRefreshController, systemAutoRefreshClock, type AutoRefreshClock, type RefreshReason } from './auto-refresh'
 import { DEFAULT_FONT_SIZE, FONT_SIZE_KEY, fontSizeOptions, isCompactFont } from './appearance'
 import { itemSections, type ItemBranch } from './item-hierarchy'
 import { statusIconFile } from './status-icons'
-import type { BotSource, JobSnapshot, JobStatus, ProgressSnapshot } from './model'
+import type { ActiveSessionsSnapshot, ActiveWorker, BotSource, JobSnapshot, JobStatus, ProgressSnapshot } from './model'
 import './protocol'
 import { emptySnapshot } from './empty-snapshot'
 
@@ -36,14 +37,28 @@ type RefreshUi =
   | { state: 'success'; message: string }
   | { state: 'error'; message: string }
 
-const AUTO_REFRESH_INTERVAL_MS = 60_000
+const HOME_AUTO_REFRESH_INTERVAL_MS = 60_000
+const LAST_REFRESH_TICK_MS = 1_000
+const DEFAULT_ACTIVE_SESSION_REFRESH_INTERVAL_MINUTES = '2'
+const ACTIVE_SESSION_REFRESH_INTERVAL_KEY = 'activeSessionRefreshIntervalMinutes'
+const activeSessionRefreshIntervalOptions = [
+  { value: 'off', label: 'Off' },
+  { value: '1', label: '1 minute' },
+  { value: '2', label: '2 minutes' },
+  { value: '5', label: '5 minutes' },
+  { value: '10', label: '10 minutes' }
+] as const
 const MAX_DISCOVERED_SOURCES = 100
 
-const activeTab = atom<'home' | 'warnings' | 'settings'>('home')
+const activeTab = atom<'home' | 'workers' | 'warnings' | 'settings'>('home')
 const expandedItems = atom<readonly string[]>([])
 const preferredFontSize = atom<string>(FONT_SIZE_KEY, DEFAULT_FONT_SIZE, { persist: 'storage' })
 const typographySize = derived(() => isCompactFont(read(preferredFontSize)) ? 'xs' : 'sm')
+const activeSessionRefreshIntervalMinutes = atom<string>(
+  ACTIVE_SESSION_REFRESH_INTERVAL_KEY, DEFAULT_ACTIVE_SESSION_REFRESH_INTERVAL_MINUTES, { persist: 'storage' }
+)
 const selectedSourceKeys = atom<readonly string[]>('selectedSourceKeys', [], { persist: 'storage' })
+const activeSessionScope = atom<'settings' | 'all'>('settings')
 const savedRefresh = atom<{ sourceKeys: readonly string[]; snapshot: ProgressSnapshot } | null>(
   'lastSuccessfulRefresh', null, { persist: 'plugin' }
 )
@@ -55,11 +70,29 @@ const matchingRefresh = derived(() => {
 })
 const currentSnapshot = derived(() => read(matchingRefresh) ?? emptySnapshot())
 const availableSources = atom<readonly BotSource[]>([])
+const activeSessionSourceKeys = derived(() => read(activeSessionScope) === 'settings'
+  ? normalizeSourceKeys(read(selectedSourceKeys))
+  : normalizeSourceKeys(read(availableSources).map(pairingSourceKey)))
+const savedSessionRefresh = atom<{
+  scope: 'settings' | 'all'
+  sourceKeys: readonly string[]
+  snapshot: ActiveSessionsSnapshot
+} | null>('lastSuccessfulSessionRefresh', null, { persist: 'plugin' })
+const matchingSessionRefresh = derived(() => {
+  const cached = read(savedSessionRefresh)
+  const scope = read(activeSessionScope)
+  const keys = read(activeSessionSourceKeys)
+  if (!cached || cached.scope !== scope || cached.sourceKeys.length !== keys.length
+    || !keys.every((key) => cached.sourceKeys.includes(key))) return null
+  return cached.snapshot
+})
 const sourcesUi = atom<RefreshUi>({ state: 'idle', message: 'Bot sources have not been discovered yet.' })
 const refreshUi = atom<RefreshUi>({
   state: 'idle',
   message: ''
 })
+const sessionRefreshUi = atom<RefreshUi>({ state: 'idle', message: '' })
+const lastRefreshNow = atom<number>(Date.now())
 const messageSourceKey = atom<string | null>('homeChatSourceKey', null, { persist: 'storage' })
 const messageSources = derived(() => {
   const byKey = sourceIndex(read(availableSources))
@@ -76,12 +109,60 @@ const messageUi = atom<{
   state: 'idle' | 'sending' | 'sent' | 'error' | 'unknown'
   message: string
 }>({ state: 'idle', message: '' })
+const workspaceOpenUi = atom<{
+  workerKey: string | null
+  state: 'idle' | 'opening' | 'opened' | 'unavailable' | 'error'
+  message: string
+}>({ workerKey: null, state: 'idle', message: '' })
 
 let panelVisible: ReadonlyAtom<boolean> | undefined
 let panelSignal: AbortSignal | undefined
 let panelMounted = false
-let autoRefresh: AutoRefreshController | undefined
+let homeAutoRefresh: AutoRefreshController | undefined
+let sessionAutoRefresh: AutoRefreshController | undefined
+let lastRefreshTick: unknown
 let messageOperationCounter = 0
+let refreshClock: AutoRefreshClock = systemAutoRefreshClock
+
+export function setRefreshClockForTests(clock: AutoRefreshClock | null) {
+  refreshClock = clock ?? systemAutoRefreshClock
+}
+
+function currentTimeMs(): number {
+  return refreshClock.currentTimeMs?.() ?? Date.now()
+}
+
+export function formatLastRefresh(capturedAt: number, now = currentTimeMs()): string {
+  const elapsedSeconds = Math.max(0, Math.floor((now - capturedAt) / 1_000))
+  if (elapsedSeconds < 60) return `${elapsedSeconds}s ago`
+  return `${Math.floor(elapsedSeconds / 60)}m ${elapsedSeconds % 60}s ago`
+}
+
+function syncLastRefreshTick(enabled: boolean) {
+  if (!enabled) {
+    if (lastRefreshTick !== undefined) refreshClock.clearInterval(lastRefreshTick)
+    lastRefreshTick = undefined
+    return
+  }
+  if (lastRefreshTick !== undefined) return
+  lastRefreshTick = refreshClock.setInterval(() => {
+    set(lastRefreshNow, currentTimeMs())
+  }, LAST_REFRESH_TICK_MS)
+  queueMicrotask(() => {
+    if (lastRefreshTick !== undefined) set(lastRefreshNow, currentTimeMs())
+  })
+}
+
+function normalizeActiveSessionRefreshInterval(value: unknown): string {
+  return typeof value === 'string' && activeSessionRefreshIntervalOptions.some((option) => option.value === value)
+    ? value
+    : DEFAULT_ACTIVE_SESSION_REFRESH_INTERVAL_MINUTES
+}
+
+function activeSessionRefreshIntervalMs(value = read(activeSessionRefreshIntervalMinutes)): number {
+  const normalized = normalizeActiveSessionRefreshInterval(value)
+  return Number(normalized === 'off' ? DEFAULT_ACTIVE_SESSION_REFRESH_INTERVAL_MINUTES : normalized) * 60_000
+}
 
 function normalizeSourceKeys(value: readonly string[]): string[] {
   const valid = value.filter((entry) => typeof entry === 'string' && entry.length > 0 && entry.length <= 512)
@@ -182,23 +263,76 @@ async function fetchSnapshot(reason: RefreshReason): Promise<boolean> {
   }
 }
 
-async function refreshNow() {
-  await autoRefresh?.requestManual()
+async function fetchSessions(reason: RefreshReason): Promise<boolean> {
+  if (!panelMounted) return false
+  const signal = panelSignal
+  const label = reason === 'automatic' ? 'Automatic refresh' : 'Refresh'
+  const scope = read(activeSessionScope)
+  const sourceKeys = read(activeSessionSourceKeys)
+  if (sourceKeys.length === 0) return true
+  set(sessionRefreshUi, { state: 'loading', message: `${label} is reading active bot and worker sessions...` })
+  try {
+    const next = await plugin.request('overview.sessions.refresh', { sourceKeys }, { timeoutMs: 60_000, signal })
+    if (!panelMounted || signal?.aborted) return false
+    const currentKeys = read(activeSessionSourceKeys)
+    const sameScope = scope === read(activeSessionScope)
+    const sameKeys = sourceKeys.length === currentKeys.length && sourceKeys.every((key) => currentKeys.includes(key))
+    if (sameScope && sameKeys) set(savedSessionRefresh, { scope, sourceKeys, snapshot: next })
+    set(sessionRefreshUi, { state: 'success', message: `${label} completed at ${new Date(next.capturedAt).toISOString()}.` })
+    return true
+  } catch {
+    if (!panelMounted || signal?.aborted) return false
+    set(sessionRefreshUi, {
+      state: 'error',
+      message: `${label} failed. The last successful active session list remains visible; automatic refresh is paused until a successful manual refresh or this view is reopened.`
+    })
+    return false
+  }
+}
+
+async function refreshHomeNow() {
+  await homeAutoRefresh?.requestManual()
+}
+
+async function refreshSessionsNow() {
+  await sessionAutoRefresh?.requestManual()
+}
+
+function changeActiveSessionScope(value: string) {
+  set(activeSessionScope, value === 'all' ? 'all' : 'settings')
+  queueMicrotask(() => { void sessionAutoRefresh?.requestManual() })
+}
+
+async function changeActiveSessionRefreshInterval(value: string) {
+  const normalized = normalizeActiveSessionRefreshInterval(value)
+  if (normalized === 'off') sessionAutoRefresh?.sync(false)
+  await storage.set(ACTIVE_SESSION_REFRESH_INTERVAL_KEY, normalized)
+  set(activeSessionRefreshIntervalMinutes, normalized)
+  if (normalized === 'off') return
+  sessionAutoRefresh?.setIntervalMs(activeSessionRefreshIntervalMs(normalized))
 }
 
 export function setup(ctx: PanelContext) {
   panelMounted = true
   panelVisible = ctx.visible
   panelSignal = ctx.signal
-  autoRefresh = new AutoRefreshController(systemAutoRefreshClock, AUTO_REFRESH_INTERVAL_MS, fetchSnapshot)
+  set(lastRefreshNow, currentTimeMs())
+  homeAutoRefresh = new AutoRefreshController(refreshClock, HOME_AUTO_REFRESH_INTERVAL_MS, fetchSnapshot)
+  const storedInterval = read(activeSessionRefreshIntervalMinutes)
+  const normalizedInterval = normalizeActiveSessionRefreshInterval(storedInterval)
+  if (storedInterval !== normalizedInterval) set(activeSessionRefreshIntervalMinutes, normalizedInterval)
+  sessionAutoRefresh = new AutoRefreshController(refreshClock, activeSessionRefreshIntervalMs(normalizedInterval), fetchSessions)
   const normalized = normalizeSourceKeys(read(selectedSourceKeys))
   set(selectedSourceKeys, normalized)
   void loadSources()
 
   return () => {
     panelMounted = false
-    autoRefresh?.dispose()
-    autoRefresh = undefined
+    homeAutoRefresh?.dispose()
+    sessionAutoRefresh?.dispose()
+    syncLastRefreshTick(false)
+    homeAutoRefresh = undefined
+    sessionAutoRefresh = undefined
     panelVisible = undefined
     panelSignal = undefined
   }
@@ -443,6 +577,7 @@ function HomeView() {
   const refreshing = ui.state === 'loading'
   const hasError = ui.state === 'error'
   const hasPartialError = snapshot.sources?.some((source) => source.status === 'error') ?? false
+  const relativeTimeNow = read(lastRefreshNow)
 
   return (
     <Stack gap="md">
@@ -455,9 +590,11 @@ function HomeView() {
             <Text size={size} weight="medium" muted>Refresh</Text>
           </Box>
         ) : (
-          <Button size={size} icon="refresh" disabled={!hasSelectedSources} onPress={refreshNow}>Refresh</Button>
+          <Button size={size} icon="refresh" disabled={!hasSelectedSources} onPress={refreshHomeNow}>Refresh</Button>
         )}
-        <Text muted size={size}>Last refresh: {lastRefresh ? <RelativeTime at={lastRefresh.capturedAt} /> : 'Not yet'}</Text>
+        <Text muted size={size}>Last refresh: {lastRefresh
+          ? formatLastRefresh(lastRefresh.capturedAt, relativeTimeNow)
+          : 'Not yet'}</Text>
       </Row>
 
       {hasError ? (
@@ -511,6 +648,136 @@ function WarningsView() {
   )
 }
 
+function activeWorkerKey(worker: ActiveWorker) {
+  return `${worker.source.key}:${worker.kind ?? 'worker'}:${worker.id}`
+}
+
+async function openWorkerWorkspace(worker: ActiveWorker) {
+  if (!worker.workspaceId) return
+  const workerKey = activeWorkerKey(worker)
+  set(workspaceOpenUi, { workerKey, state: 'opening', message: `Opening ${worker.workspace ?? 'workspace'}...` })
+  try {
+    const result = await plugin.request(
+      'overview.workspace.open',
+      { sourceKey: worker.source.key, workerId: worker.id, workspaceId: worker.workspaceId },
+      { timeoutMs: 30_000, signal: panelSignal }
+    )
+    if (!panelMounted) return
+    set(workspaceOpenUi, { workerKey, state: result.status, message: result.message })
+  } catch {
+    if (!panelMounted) return
+    set(workspaceOpenUi, { workerKey, state: 'error', message: 'The worker workspace could not be opened.' })
+  }
+}
+
+function WorkerCard({ worker }: { worker: ActiveWorker }) {
+  const size = read(typographySize)
+  const ui = read(workspaceOpenUi)
+  const key = activeWorkerKey(worker)
+  const isBot = worker.kind === 'bot'
+  const opening = ui.workerKey === key && ui.state === 'opening'
+  return (
+    <ListItem
+      disabled={opening}
+      onPress={worker.workspaceId ? () => void openWorkerWorkspace(worker) : undefined}
+    >
+      <Box padding="sm" border radius="md" background="card">
+        <Stack gap="xs">
+          <Row gap="xs" align="center" wrap>
+            <Badge tone="success">{isBot ? 'BOT' : 'WORKER'}</Badge>
+            <Text size={size} weight="semibold">Bot: {worker.source.botName}</Text>
+            {!isBot ? <Text muted size={size}>Worker: {worker.agent ?? 'Not reported'}</Text> : null}
+          </Row>
+          <Text size={size}>{worker.title}</Text>
+          <Row gap="sm" align="center" wrap>
+            <Text muted size={size}>{worker.source.environment}</Text>
+            {worker.workspace ? (
+              <Text muted size={size}>{`${!isBot && worker.workspaceId ? 'Open workspace' : 'Workspace'}: ${worker.workspace}`}</Text>
+            ) : <Text muted size={size}>Workspace not reported</Text>}
+            {worker.server ? <Text muted size={size}>Server: {worker.server}</Text> : null}
+            <Text muted size={size}>{isBot ? 'Updated' : 'Started'} <RelativeTime at={worker.startedAt} /></Text>
+          </Row>
+        </Stack>
+      </Box>
+    </ListItem>
+  )
+}
+
+function WorkersView() {
+  const size = read(typographySize)
+  const snapshot = read(matchingSessionRefresh)
+  const lastRefresh = snapshot
+  const ui = read(sessionRefreshUi)
+  const scope = read(activeSessionScope)
+  const sourceKeys = read(activeSessionSourceKeys)
+  const hasSelectedSources = sourceKeys.length > 0
+  const refreshing = ui.state === 'loading'
+  const failedSources = snapshot?.sources.filter((source) => source.status !== 'ok') ?? []
+  const workers = snapshot?.workers ?? []
+  const openUi = read(workspaceOpenUi)
+  const relativeTimeNow = read(lastRefreshNow)
+
+  return (
+    <Stack gap="md">
+      <Select
+        label="Cakupan"
+        value={scope}
+        options={[
+          { value: 'settings', label: 'Bot di Settings' },
+          { value: 'all', label: 'Semua bot' }
+        ]}
+        onChange={changeActiveSessionScope}
+      />
+      <Row gap="sm" align="center" wrap>
+        {refreshing ? (
+          <Box direction="row" align="center" gap="xs" paddingX="sm" height={size === 'xs' ? 26 : 30} border radius="md">
+            <Spinner label="Refreshing" labelHidden />
+            <Text size={size} weight="medium" muted>Refresh</Text>
+          </Box>
+        ) : (
+          <Button size={size} icon="refresh" disabled={!hasSelectedSources} onPress={refreshSessionsNow}>Refresh</Button>
+        )}
+        <Text muted size={size}>Last refresh: {lastRefresh
+          ? formatLastRefresh(lastRefresh.capturedAt, relativeTimeNow)
+          : 'Not yet'}</Text>
+      </Row>
+
+      {ui.state === 'error' ? (
+        <Callout tone="danger" icon="error" title="Active session refresh failed">
+          <Text size={size}>The last successful active session list remains visible. Use Refresh to retry.</Text>
+        </Callout>
+      ) : null}
+
+      {failedSources.map((result, index) => (
+        <Callout key={`worker-source-${index}`} tone="warning" icon="warning" title={`${result.source?.botName ?? 'Selected source'} unavailable`}>
+          <Text size={size}>{result.message} Active sessions from other reachable sources remain visible.</Text>
+        </Callout>
+      ))}
+
+      {!hasSelectedSources ? (
+        <Text muted size={size}>{scope === 'settings'
+          ? 'Add a bot in Settings to see its active bot and worker sessions.'
+          : 'No authorized bot sources are currently visible.'}</Text>
+      ) : !lastRefresh ? (
+        <Text muted size={size}>No active session refresh results yet.</Text>
+      ) : workers.length === 0 ? (
+        <Callout tone="neutral" icon="check" title="No active sessions">
+          <Text size={size}>Reachable sources in this scope reported no direct bot sessions or worker records with state working.</Text>
+        </Callout>
+      ) : (
+        <List label="Active Sessions">
+          {workers.map((worker) => <WorkerCard key={activeWorkerKey(worker)} worker={worker} />)}
+        </List>
+      )}
+
+      {openUi.state === 'opening' ? <Spinner label={openUi.message} /> : null}
+      {openUi.state === 'opened' ? <Callout tone="success" icon="check" title="Workspace opened"><Text size={size}>{openUi.message}</Text></Callout> : null}
+      {openUi.state === 'unavailable' ? <Callout tone="warning" icon="warning" title="Workspace unavailable"><Text size={size}>{openUi.message}</Text></Callout> : null}
+      {openUi.state === 'error' ? <Callout tone="danger" icon="error" title="Workspace not opened"><Text size={size}>{openUi.message}</Text></Callout> : null}
+    </Stack>
+  )
+}
+
 function addSource(key: string) {
   const current = normalizeSourceKeys(read(selectedSourceKeys))
   if (current.includes(key)) return
@@ -546,7 +813,7 @@ function SourceSelectionCard({
       <Box direction="row" gap="sm" align="start">
         <Box grow minWidth={0}>
           <Stack gap="xs">
-            <Box minWidth={0}><Text weight="semibold" truncate>{botName}</Text></Box>
+            <Box minWidth={0}><Text size={size} weight="semibold" truncate>{botName}</Text></Box>
             <Box minWidth={0}><Text muted size={size} truncate>{hostname}</Text></Box>
           </Stack>
         </Box>
@@ -580,6 +847,12 @@ function SettingsView() {
         value={isCompactFont(read(preferredFontSize)) ? '12' : DEFAULT_FONT_SIZE}
         options={fontSizeOptions}
         onChange={(value) => set(preferredFontSize, isCompactFont(value) ? '12' : DEFAULT_FONT_SIZE)}
+      />
+      <Select
+        label="Active Sessions refresh"
+        value={normalizeActiveSessionRefreshInterval(read(activeSessionRefreshIntervalMinutes))}
+        options={activeSessionRefreshIntervalOptions}
+        onChange={changeActiveSessionRefreshInterval}
       />
       <Callout tone="neutral" icon="info" title="Explicit bot sources">
         <Stack gap="none">
@@ -634,6 +907,7 @@ function SettingsView() {
 
 const panelViews = [
   { value: 'home', label: 'Home' },
+  { value: 'workers', label: 'Active Sessions' },
   { value: 'warnings', label: 'Warnings' },
   { value: 'settings', label: 'Settings' }
 ] as const
@@ -641,8 +915,10 @@ const panelViews = [
 export default function Panel() {
   const tab = read(activeTab)
   const visible = panelVisible ? read(panelVisible) : false
-  const autoRefreshActive = visible && tab === 'home'
-  autoRefresh?.sync(autoRefreshActive && read(selectedSourceKeys).length > 0)
+  syncLastRefreshTick(visible && (tab === 'home' || tab === 'workers'))
+  homeAutoRefresh?.sync(visible && tab === 'home' && read(selectedSourceKeys).length > 0)
+  const sessionAutoRefreshEnabled = normalizeActiveSessionRefreshInterval(read(activeSessionRefreshIntervalMinutes)) !== 'off'
+  sessionAutoRefresh?.sync(sessionAutoRefreshEnabled && visible && tab === 'workers' && read(activeSessionSourceKeys).length > 0)
   return (
     <Stack gap="sm">
       <Box direction="row" align="center" gap="xs" wrap={false}>
@@ -658,6 +934,7 @@ export default function Panel() {
         ))}
       </Box>
       {tab === 'home' && <HomeView />}
+      {tab === 'workers' && <WorkersView />}
       {tab === 'warnings' && <WarningsView />}
       {tab === 'settings' && <SettingsView />}
     </Stack>

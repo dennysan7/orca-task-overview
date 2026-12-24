@@ -1,6 +1,7 @@
 export type AutoRefreshClock = {
   setInterval(callback: () => void, intervalMs: number): unknown
   clearInterval(handle: unknown): void
+  currentTimeMs?: () => number
 }
 
 export type RefreshReason = 'automatic' | 'manual'
@@ -14,7 +15,7 @@ export class AutoRefreshController {
 
   constructor(
     private readonly clock: AutoRefreshClock,
-    private readonly intervalMs: number,
+    private intervalMs: number,
     private readonly refresh: (reason: RefreshReason) => Promise<boolean>
   ) {}
 
@@ -40,6 +41,14 @@ export class AutoRefreshController {
       this.startTimer()
     }
     return result
+  }
+
+  setIntervalMs(intervalMs: number) {
+    if (this.disposed || intervalMs === this.intervalMs) return
+    this.intervalMs = intervalMs
+    if (!this.enabled) return
+    this.stopTimer()
+    this.startTimer()
   }
 
   dispose() {
@@ -86,5 +95,8 @@ export const systemAutoRefreshClock: AutoRefreshClock = {
   },
   clearInterval(handle) {
     globalThis.clearInterval(handle as ReturnType<typeof setInterval>)
+  },
+  currentTimeMs() {
+    return Date.now()
   }
 }

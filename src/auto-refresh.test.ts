@@ -97,3 +97,23 @@ test('does not overlap requests and pauses repeated automatic retries after fail
   assert.equal(clock.activeTimers, 1)
   controller.dispose()
 })
+
+test('replaces an enabled interval without creating a second timer', async () => {
+  const clock = new ControlledClock()
+  const calls: number[] = []
+  const controller = new AutoRefreshController(clock, 60_000, async () => {
+    calls.push(clock.now)
+    return true
+  })
+
+  controller.sync(true)
+  await clock.advance(0)
+  controller.setIntervalMs(120_000)
+  assert.equal(clock.activeTimers, 1)
+  await clock.advance(119_999)
+  assert.deepEqual(calls, [0])
+  await clock.advance(1)
+  assert.deepEqual(calls, [0, 120_000])
+  assert.equal(clock.activeTimers, 1)
+  controller.dispose()
+})

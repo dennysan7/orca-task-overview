@@ -1,9 +1,10 @@
-import type { BotSource, EvidenceState, ItemDecision, JobStatus, ProgressSnapshot } from './model'
+import type { ActiveWorker, BotSource, EvidenceState, ItemDecision, JobStatus, ProgressSnapshot } from './model'
 
 type LooseObject = Record<string, any>
 
 const MAX_ITEMS = 100
 const MAX_WORK_RECORDS = 500
+const MAX_WORKSPACES = 500
 const MAX_TITLE = 1024
 const MAX_NOTE = 4096
 const parentItemLine = /^Parent item UID: ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})[ \t]*$/gim
@@ -75,6 +76,75 @@ function itemDecisions(question: LooseObject | null | undefined): ItemDecision[]
       })
     }]
   })
+}
+
+export function parseActiveWorkers(workPayloadInput: unknown, source?: BotSource): ActiveWorker[] {
+  if (!source) return []
+  const workPayload = object(workPayloadInput, 'work payload')
+  if (workPayload.ok !== true) throw new Error('Orca CLI returned ok=false')
+  const workResult = object(workPayload.result, 'work result')
+  const workRecords = array(workResult.items, 'work result.items', MAX_WORK_RECORDS)
+  const workspaceRecords = array(workResult.workspaces ?? [], 'work result.workspaces', MAX_WORKSPACES)
+  const workspaceIds = new Map<string, string[]>()
+  for (const workspace of workspaceRecords) {
+    const name = text(workspace.name, 'workspace.name', 512) as string
+    const id = text(workspace.id, 'workspace.id', 1024) as string
+    workspaceIds.set(name, [...(workspaceIds.get(name) ?? []), id])
+  }
+  return workRecords.flatMap((work): ActiveWorker[] => {
+    if (work.state !== 'working') return []
+    const dispatchId = text(work.dispatchId, 'work.dispatchId', 128) as string
+    const workspace = text(work.workspace, 'work.workspace', 512, true)
+    const matchingWorkspaceIds = workspace ? workspaceIds.get(workspace) ?? [] : []
+    return [{
+      id: text(work.id, 'work.id', 128, true) ?? dispatchId,
+      kind: 'worker',
+      source,
+      title: text(work.title, 'work.title', MAX_TITLE) as string,
+      agent: text(work.agent, 'work.agent', 128, true),
+      workspace,
+      workspaceId: matchingWorkspaceIds.length === 1 ? matchingWorkspaceIds[0] : null,
+      server: text(work.server, 'work.server', 512, true),
+      startedAt: integer(work.startedAt, 'work.startedAt')
+    }]
+  }).sort((left, right) => right.startedAt - left.startedAt)
+}
+
+export function parseActiveBotSessions(
+  chatPayloadInput: unknown,
+  agentPayloadInput: unknown,
+  source?: BotSource
+): ActiveWorker[] {
+  if (!source) return []
+  const chatPayload = object(chatPayloadInput, 'chat payload')
+  const agentPayload = object(agentPayloadInput, 'agent payload')
+  if (chatPayload.ok !== true || agentPayload.ok !== true) throw new Error('Orca CLI returned ok=false')
+  const chats = array(object(chatPayload.result, 'chat result').chats, 'chat result.chats', 500)
+  const agents = array(object(agentPayload.result, 'agent result').agents, 'agent result.agents', 1000)
+  const chatTitles = new Map<string, string>()
+  for (const chat of chats) {
+    if (chat.closed === true) continue
+    const id = text(chat.id, 'chat.id', 128) as string
+    const title = text(chat.title, 'chat.title', MAX_TITLE, true)
+    chatTitles.set(id, title ?? (chat.home === true ? 'Home' : 'Untitled chat'))
+  }
+  const seen = new Set<string>()
+  return agents.flatMap((agent): ActiveWorker[] => {
+    const id = text(agent.orcaSessionId, 'agent.orcaSessionId', 128) as string
+    if (agent.kind !== 'chat' || agent.state !== 'working' || !chatTitles.has(id) || seen.has(id)) return []
+    seen.add(id)
+    return [{
+      id,
+      kind: 'bot',
+      source,
+      title: chatTitles.get(id) as string,
+      agent: text(agent.agent, 'agent.agent', 128, true),
+      workspace: text(agent.workspace, 'agent.workspace', 512, true),
+      workspaceId: null,
+      server: null,
+      startedAt: integer(agent.updatedAt, 'agent.updatedAt')
+    }]
+  }).sort((left, right) => right.startedAt - left.startedAt)
 }
 
 export function buildSnapshot(
@@ -210,6 +280,7 @@ export function buildSnapshot(
     newestItemAt: jobs.length > 0 ? Math.max(...jobs.map((job) => job.updatedAt)) : null,
     staleAfterMinutes: 15,
     jobs,
+    workers: parseActiveWorkers(workPayloadInput, source),
     relation: {
       itemDispatchLinks,
       workRecords: workRecords.length,

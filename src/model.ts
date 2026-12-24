@@ -26,6 +26,23 @@ export type WorkEvidence = {
   server: string | null
 }
 
+export type ActiveWorker = {
+  id: string
+  kind?: 'bot' | 'worker'
+  source: BotSource
+  title: string
+  agent: string | null
+  workspace: string | null
+  workspaceId: string | null
+  server: string | null
+  startedAt: number
+}
+
+export type WorkspaceOpenResult = {
+  status: 'opened' | 'unavailable' | 'error'
+  message: string
+}
+
 export type BotSource = {
   key: string
   botId: string
@@ -38,7 +55,7 @@ export type BotSource = {
 
 export type SourceRefreshResult = {
   source: BotSource | null
-  status: 'ok' | 'error'
+  status: 'ok' | 'partial' | 'error'
   message: string
   itemCount: number
 }
@@ -88,6 +105,7 @@ export type ProgressSnapshot = {
   newestItemAt: number | null
   staleAfterMinutes: number
   jobs: readonly JobSnapshot[]
+  workers: readonly ActiveWorker[]
   relation: {
     itemDispatchLinks: number
     workRecords: number
@@ -97,6 +115,12 @@ export type ProgressSnapshot = {
   sourceCommands: readonly string[]
   warnings: readonly string[]
   sources?: readonly SourceRefreshResult[]
+}
+
+export type ActiveSessionsSnapshot = {
+  capturedAt: number
+  workers: readonly ActiveWorker[]
+  sources: readonly SourceRefreshResult[]
 }
 
 export type RefreshState =

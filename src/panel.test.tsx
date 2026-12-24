@@ -4,6 +4,7 @@ import type { MountOptions } from 'orca/testing'
 import { buildSnapshot } from './snapshot-builder'
 import * as panel from './panel'
 import type { BotSource } from './model'
+import type { AutoRefreshClock } from './auto-refresh'
 import { AVERY_SOURCE, snapshot } from './test-fixtures'
 
 function mockHost(options: Parameters<typeof createHost>[0] = {}) {
@@ -16,6 +17,44 @@ function mockHost(options: Parameters<typeof createHost>[0] = {}) {
 // Tests for explicit actions keep automatic visibility refresh disabled unless they opt in.
 function mount(module: typeof panel, options?: MountOptions) {
   return mountPanel(module, { visible: false, host: mockHost(), ...options })
+}
+
+class PanelClock implements AutoRefreshClock {
+  now = 0
+  private nextId = 1
+  private timers = new Map<number, { callback: () => void; intervalMs: number; nextAt: number }>()
+
+  setInterval(callback: () => void, intervalMs: number): unknown {
+    const id = this.nextId++
+    this.timers.set(id, { callback, intervalMs, nextAt: this.now + intervalMs })
+    return id
+  }
+
+  clearInterval(handle: unknown) {
+    this.timers.delete(handle as number)
+  }
+
+  currentTimeMs = () => this.now
+
+  get activeTimers() {
+    return this.timers.size
+  }
+
+  async advance(ms: number) {
+    const target = this.now + ms
+    while (true) {
+      const nextAt = Math.min(...[...this.timers.values()].map((timer) => timer.nextAt), Infinity)
+      if (nextAt > target) break
+      this.now = nextAt
+      for (const timer of [...this.timers.values()].filter((entry) => entry.nextAt === nextAt)) {
+        timer.nextAt += timer.intervalMs
+        timer.callback()
+      }
+      await Promise.resolve()
+    }
+    this.now = target
+    await Promise.resolve()
+  }
 }
 
 test('starts a fresh install without stored sources or sample Items', async () => {
@@ -424,10 +463,10 @@ test('restores the last successful snapshot and timestamp after Home is reopened
     })
   })
   assert.ok(reopened.find({ text: title }))
-  assert.equal(reopened.find({ type: 'RelativeTime' })?.props.at, capturedAt)
+  assert.ok(reopened.find({ text: /Last refresh: \d+s ago/ }))
   await reopened.press({ text: 'Refresh' })
   assert.ok(reopened.find({ text: title }))
-  assert.equal(reopened.find({ type: 'RelativeTime' })?.props.at, capturedAt)
+  assert.ok(reopened.find({ text: /Last refresh: \d+s ago/ }))
   await reopened.unmount()
 
   const differentSelection = await mount(panel, {
@@ -439,14 +478,90 @@ test('restores the last successful snapshot and timestamp after Home is reopened
   await differentSelection.unmount()
 })
 
-test('applies the selected font size to navigation and Home after reopening', async () => {
-  const host = mockHost({ requests: { 'overview.snapshot.refresh': () => snapshot } })
+test('Home last refresh shows live seconds without adding requests and stops ticking when hidden by another tab', async () => {
+  const clock = new PanelClock()
+  panel.setRefreshClockForTests(clock)
+  let snapshotRequests = 0
+  const initial = await mount(panel, {
+    host: mockHost({ requests: {
+      'overview.sources.list': () => ({ sources: [AVERY_SOURCE] }),
+      'overview.snapshot.refresh': () => {
+        snapshotRequests += 1
+        return { ...snapshot, capturedAt: clock.now }
+      }
+    } })
+  })
+  await initial.press({ text: 'Refresh' })
+  const persisted = initial.persisted
+  await initial.unmount()
+
+  const reopened = await mount(panel, {
+    visible: true,
+    persisted,
+    host: mockHost({
+      storage: { selectedSourceKeys: persisted.storage.selectedSourceKeys },
+      requests: {
+        'overview.sources.list': () => ({ sources: [AVERY_SOURCE] }),
+        'overview.snapshot.refresh': () => {
+          snapshotRequests += 1
+          throw hostError('refresh_failed', 'Fixture refresh failed')
+        }
+      }
+    })
+  })
+  await clock.advance(0)
+  await reopened.settled()
+  assert.equal(snapshotRequests, 2)
+  assert.ok(reopened.find({ text: 'Last refresh: 0s ago' }))
+  assert.equal(clock.activeTimers, 1)
+
+  await clock.advance(59_000)
+  await reopened.settled()
+  assert.ok(reopened.find({ text: 'Last refresh: 59s ago' }))
+  assert.equal(snapshotRequests, 2)
+  await clock.advance(1_000)
+  await reopened.settled()
+  assert.ok(reopened.find({ text: 'Last refresh: 1m 0s ago' }))
+  assert.equal(snapshotRequests, 2)
+  await clock.advance(2_000)
+  await reopened.settled()
+  assert.ok(reopened.find({ text: 'Last refresh: 1m 2s ago' }))
+  assert.equal(snapshotRequests, 2)
+
+  await reopened.press({ type: 'Button', text: 'Settings' })
+  assert.equal(clock.activeTimers, 0)
+  await reopened.unmount()
+  panel.setRefreshClockForTests(null)
+})
+
+test('applies the selected font size to navigation, Home, Settings and Active Sessions after reopening', async () => {
+  const activeSessionTitle = 'Review active typography'
+  const activeSessions = {
+    capturedAt: snapshot.capturedAt,
+    workers: [{
+      id: 'typography-worker', kind: 'worker' as const, source: AVERY_SOURCE, title: activeSessionTitle,
+      agent: 'codex', workspace: 'typography-worker', workspaceId: 'typography-worker-id', server: null, startedAt: 1000
+    }],
+    sources: [{ source: AVERY_SOURCE, status: 'ok' as const, message: 'Loaded.', itemCount: 1 }]
+  }
+  const host = mockHost({
+    storage: { selectedSourceKeys: [AVERY_SOURCE.key] },
+    requests: {
+      'overview.sources.list': () => ({ sources: [AVERY_SOURCE] }),
+      'overview.snapshot.refresh': () => snapshot,
+      'overview.sessions.refresh': () => activeSessions
+    }
+  })
   const view = await mount(panel, { host })
   await view.press({ text: 'Refresh' })
   await view.press({ type: 'Button', text: 'Settings' })
   await view.select({ label: 'Font size' }, '12')
   assert.equal(view.persisted.storage.jobProgressFontSize, '12')
   assert.equal(view.find({ type: 'Button', text: 'Home' })?.props.size, 'xs')
+  assert.equal(view.find({ type: 'Text', text: AVERY_SOURCE.botName })?.props.size, 'xs')
+  await view.press({ type: 'Button', text: 'Active Sessions' })
+  await view.press({ text: 'Refresh' })
+  assert.equal(view.find({ type: 'Text', text: activeSessionTitle })?.props.size, 'xs')
   const persisted = view.persisted
   await view.unmount()
 
@@ -454,6 +569,10 @@ test('applies the selected font size to navigation and Home after reopening', as
   assert.equal(reopened.find({ type: 'Text', text: snapshot.jobs[0].title })?.props.size, 'xs')
   await reopened.press({ type: 'Button', text: 'Settings' })
   await reopened.select({ label: 'Font size' }, '14')
+  assert.equal(reopened.find({ type: 'Text', text: AVERY_SOURCE.botName })?.props.size, 'sm')
+  await reopened.press({ type: 'Button', text: 'Active Sessions' })
+  await reopened.press({ text: 'Refresh' })
+  assert.equal(reopened.find({ type: 'Text', text: activeSessionTitle })?.props.size, 'sm')
   await reopened.press({ type: 'Button', text: 'Home' })
   assert.equal(reopened.find({ type: 'Text', text: snapshot.jobs[0].title })?.props.size, 'sm')
   await reopened.unmount()
@@ -700,6 +819,184 @@ test('moves latest shared worker warnings to Warnings without another fetch', as
   await view.unmount()
 })
 
+test('polls active sessions only while Active Sessions is visible and refreshes each scope without changing Settings', async () => {
+  const clock = new PanelClock()
+  panel.setRefreshClockForTests(clock)
+  const second: BotSource = {
+    ...AVERY_SOURCE,
+    key: '99999999-9999-4999-8999-999999999999::88888888-8888-4888-8888-888888888888',
+    botId: '88888888-8888-4888-8888-888888888888',
+    botName: 'Morgan - Engineering',
+    label: 'Morgan',
+    runtimeId: '99999999-9999-4999-8999-999999999999',
+    selector: 'paired',
+    environment: 'Paired'
+  }
+  let homeRequests = 0
+  const sessionRequests: string[][] = []
+  const host = mockHost({
+    storage: { selectedSourceKeys: [AVERY_SOURCE.key] },
+    requests: {
+      'overview.sources.list': () => ({ sources: [AVERY_SOURCE, second] }),
+      'overview.snapshot.refresh': () => {
+        homeRequests += 1
+        return { ...snapshot, capturedAt: clock.now }
+      },
+      'overview.sessions.refresh': (input) => {
+        sessionRequests.push([...input.sourceKeys])
+        return { capturedAt: clock.now, workers: [], sources: [] }
+      }
+    }
+  })
+  const view = await mount(panel, { visible: true, host })
+  await clock.advance(0)
+  assert.equal(homeRequests, 1)
+  assert.equal(sessionRequests.length, 0)
+  await clock.advance(60_000)
+  assert.equal(homeRequests, 2)
+  assert.equal(sessionRequests.length, 0)
+
+  await view.press({ type: 'Button', text: 'Active Sessions' })
+  await clock.advance(0)
+  assert.equal(view.find({ label: 'Cakupan' })?.props.value, 'settings')
+  assert.deepEqual(sessionRequests, [[pairingSourceKey(AVERY_SOURCE)]])
+  await clock.advance(120_000)
+  assert.equal(sessionRequests.length, 2)
+
+  await view.press({ type: 'Button', text: 'Warnings' })
+  await clock.advance(120_000)
+  assert.equal(sessionRequests.length, 2)
+  await view.press({ type: 'Button', text: 'Active Sessions' })
+  await clock.advance(0)
+  assert.equal(sessionRequests.length, 3)
+
+  await view.select({ label: 'Cakupan' }, 'all')
+  await clock.advance(0)
+  assert.deepEqual([...sessionRequests.at(-1) ?? []].sort(), [pairingSourceKey(AVERY_SOURCE), pairingSourceKey(second)].sort())
+  assert.deepEqual(view.persisted.storage.selectedSourceKeys, [pairingSourceKey(AVERY_SOURCE)])
+
+  await view.setVisible(false)
+  await clock.advance(120_000)
+  assert.equal(sessionRequests.length, 4)
+  await view.setVisible(true)
+  await clock.advance(0)
+  assert.equal(sessionRequests.length, 5)
+  await view.unmount()
+  await clock.advance(120_000)
+  assert.equal(sessionRequests.length, 5)
+  panel.setRefreshClockForTests(null)
+})
+
+test('persists a validated Active Sessions refresh interval and defaults missing or invalid values to two minutes', async () => {
+  const clock = new PanelClock()
+  panel.setRefreshClockForTests(clock)
+  const sessionRequests: number[] = []
+  const host = mockHost({
+    storage: { activeSessionRefreshIntervalMinutes: 'invalid' },
+    requests: {
+      'overview.sources.list': () => ({ sources: [AVERY_SOURCE] }),
+      'overview.sessions.refresh': () => {
+        sessionRequests.push(clock.now)
+        return { capturedAt: clock.now, workers: [], sources: [] }
+      }
+    }
+  })
+  const view = await mount(panel, { visible: true, host })
+  await view.press({ type: 'Button', text: 'Settings' })
+  const interval = view.find({ label: 'Active Sessions refresh' })
+  assert.equal(interval?.props.value, '2')
+  assert.deepEqual(interval?.props.options, [
+    { value: 'off', label: 'Off' },
+    { value: '1', label: '1 minute' },
+    { value: '2', label: '2 minutes' },
+    { value: '5', label: '5 minutes' },
+    { value: '10', label: '10 minutes' }
+  ])
+  assert.equal(view.persisted.storage.activeSessionRefreshIntervalMinutes, '2')
+
+  await view.select({ label: 'Active Sessions refresh' }, '5')
+  assert.equal(view.persisted.storage.activeSessionRefreshIntervalMinutes, '5')
+  assert.deepEqual(host.callsOf('storage.set').at(-1), {
+    key: 'activeSessionRefreshIntervalMinutes', value: '5'
+  })
+  assert.equal(clock.activeTimers, 0)
+  await view.press({ type: 'Button', text: 'Active Sessions' })
+  await clock.advance(0)
+  assert.deepEqual(sessionRequests, [clock.now])
+  assert.equal(clock.activeTimers, 2)
+  await clock.advance(299_999)
+  assert.equal(sessionRequests.length, 1)
+  await clock.advance(1)
+  assert.equal(sessionRequests.length, 2)
+  assert.equal(clock.activeTimers, 2)
+  await view.unmount()
+  panel.setRefreshClockForTests(null)
+})
+
+test('Off keeps only the visible label tick and enabling an interval adds one guarded polling timer', async () => {
+  const clock = new PanelClock()
+  panel.setRefreshClockForTests(clock)
+  const sessionRequests: number[] = []
+  const host = mockHost({
+    requests: {
+      'overview.sources.list': () => ({ sources: [AVERY_SOURCE] }),
+      'overview.sessions.refresh': () => {
+        sessionRequests.push(clock.now)
+        return { capturedAt: clock.now, workers: [], sources: [] }
+      }
+    }
+  })
+  const view = await mount(panel, { visible: true, host })
+  await view.press({ type: 'Button', text: 'Settings' })
+  await view.select({ label: 'Active Sessions refresh' }, 'off')
+  assert.equal(view.persisted.storage.activeSessionRefreshIntervalMinutes, 'off')
+  assert.deepEqual(host.callsOf('storage.set').at(-1), {
+    key: 'activeSessionRefreshIntervalMinutes', value: 'off'
+  })
+  await view.press({ type: 'Button', text: 'Active Sessions' })
+  await clock.advance(0)
+  assert.deepEqual(sessionRequests, [])
+  assert.equal(clock.activeTimers, 1)
+
+  await view.setVisible(false)
+  await view.setVisible(true)
+  await clock.advance(0)
+  assert.deepEqual(sessionRequests, [])
+  assert.equal(clock.activeTimers, 1)
+  await view.press({ text: 'Refresh' })
+  assert.deepEqual(sessionRequests, [clock.now])
+  assert.equal(clock.activeTimers, 1)
+  assert.ok(view.find({ text: 'Last refresh: 0s ago' }))
+  await clock.advance(59_000)
+  await view.settled()
+  assert.ok(view.find({ text: 'Last refresh: 59s ago' }))
+  assert.deepEqual(sessionRequests, [0])
+  await clock.advance(1_000)
+  await view.settled()
+  assert.ok(view.find({ text: 'Last refresh: 1m 0s ago' }))
+  assert.deepEqual(sessionRequests, [0])
+  await clock.advance(2_000)
+  await view.settled()
+  assert.ok(view.find({ text: 'Last refresh: 1m 2s ago' }))
+  assert.deepEqual(sessionRequests, [0])
+
+  await view.press({ type: 'Button', text: 'Settings' })
+  await view.select({ label: 'Active Sessions refresh' }, '1')
+  assert.deepEqual(host.callsOf('storage.set').at(-1), {
+    key: 'activeSessionRefreshIntervalMinutes', value: '1'
+  })
+  assert.equal(clock.activeTimers, 0)
+  await view.press({ type: 'Button', text: 'Active Sessions' })
+  await clock.advance(0)
+  assert.equal(sessionRequests.length, 2)
+  assert.equal(clock.activeTimers, 2)
+  await clock.advance(60_000)
+  assert.equal(sessionRequests.length, 3)
+  assert.equal(clock.activeTimers, 2)
+  await view.unmount()
+  panel.setRefreshClockForTests(null)
+})
+
 test('Warnings has a legible empty state from the latest fetched data', async () => {
   const next = { ...snapshot, capturedAt: snapshot.capturedAt + 4321, warnings: [] }
   const host = mockHost({ requests: { 'overview.snapshot.refresh': () => next } })
@@ -709,6 +1006,111 @@ test('Warnings has a legible empty state from the latest fetched data', async ()
   await view.press({ type: 'Button', text: 'Warnings' })
   assert.ok(view.find({ text: /No worker data warnings/ }))
   assert.ok(view.find({ text: new RegExp(new Date(next.capturedAt).toISOString()) }))
+  await view.unmount()
+})
+
+test('Active Sessions shows direct bot and worker sessions from multiple bots and excludes idle records', async () => {
+  const second: BotSource = {
+    ...AVERY_SOURCE,
+    key: '99999999-9999-4999-8999-999999999999::88888888-8888-4888-8888-888888888888',
+    botId: '88888888-8888-4888-8888-888888888888',
+    botName: 'Morgan - Engineering',
+    label: 'Morgan',
+    runtimeId: '99999999-9999-4999-8999-999999999999',
+    selector: 'local',
+    environment: 'Local'
+  }
+  let openedInput: { sourceKey: string; workerId: string; workspaceId: string } | null = null
+  const next = {
+    ...snapshot,
+    workers: [
+      { id: 'bot-one', kind: 'bot' as const, source: AVERY_SOURCE, title: 'Coordinate active delivery', agent: 'codex',
+        workspace: 'Avery home', workspaceId: null, server: null, startedAt: 1100 },
+      { id: 'worker-one', kind: 'worker' as const, source: AVERY_SOURCE, title: 'Review active worker data', agent: 'codex',
+        workspace: 'overview-worker', workspaceId: 'overview-worker-id', server: null, startedAt: 1000 },
+      { id: 'worker-two', kind: 'worker' as const, source: second, title: 'Verify paired source mapping', agent: 'claude',
+        workspace: null, workspaceId: null, server: 'remote.example.invalid', startedAt: 900 }
+    ],
+    sources: [
+      { source: AVERY_SOURCE, status: 'ok' as const, message: 'Loaded.', itemCount: 1 },
+      { source: second, status: 'ok' as const, message: 'Loaded.', itemCount: 0 }
+    ]
+  }
+  const host = mockHost({
+    storage: { selectedSourceKeys: [AVERY_SOURCE.key, second.key] },
+    requests: {
+      'overview.sources.list': () => ({ sources: [AVERY_SOURCE, second] }),
+      'overview.sessions.refresh': () => next,
+      'overview.workspace.open': (input) => {
+        openedInput = input
+        return { status: 'opened' as const, message: 'Opened workspace overview-worker.' }
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+
+  await view.press({ type: 'Button', text: 'Active Sessions' })
+  await view.press({ text: 'Refresh' })
+  assert.ok(view.find({ text: `Bot: ${AVERY_SOURCE.botName}` }))
+  assert.ok(view.find({ text: `Bot: ${second.botName}` }))
+  assert.ok(view.find({ text: 'BOT' }))
+  assert.ok(view.find({ text: 'WORKER' }))
+  assert.ok(view.find({ text: 'Coordinate active delivery' }))
+  assert.ok(view.find({ text: 'Workspace: Avery home' }))
+  assert.ok(view.find({ text: 'Worker: codex' }))
+  assert.ok(view.find({ text: 'Worker: claude' }))
+  assert.ok(view.find({ text: 'Review active worker data' }))
+  assert.ok(view.find({ text: 'Open workspace: overview-worker' }))
+  assert.ok(view.find({ text: 'Server: remote.example.invalid' }))
+  const botRow = view.find({ type: 'ListItem', text: /Coordinate active delivery/ })
+  const workerWithoutWorkspace = view.find({ type: 'ListItem', text: /Verify paired source mapping/ })
+  const navigableWorker = view.find({ type: 'ListItem', text: /Review active worker data/ })
+  assert.equal(botRow?.props.disabled, false)
+  assert.equal(botRow?.props.onPress, undefined)
+  assert.equal(workerWithoutWorkspace?.props.disabled, false)
+  assert.equal(workerWithoutWorkspace?.props.onPress, undefined)
+  assert.notEqual(navigableWorker?.props.onPress, undefined)
+  assert.equal(view.find({ text: /finished|idle/i }), null)
+  await view.press({ type: 'ListItem', text: /Review active worker data/ })
+  assert.deepEqual(openedInput, {
+    sourceKey: AVERY_SOURCE.key,
+    workerId: 'worker-one',
+    workspaceId: 'overview-worker-id'
+  })
+  assert.ok(view.find({ text: /Opened workspace overview-worker/ }))
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('Active Sessions distinguishes no active sessions from a partial source failure', async () => {
+  const partial = {
+    ...snapshot,
+    workers: [],
+    sources: [
+      { source: AVERY_SOURCE, status: 'ok' as const, message: 'Loaded.', itemCount: 1 },
+      { source: null, status: 'error' as const, message: 'The selected runtime is unreachable.', itemCount: 0 }
+    ]
+  }
+  const view = await mount(panel, { host: mockHost({ requests: { 'overview.sessions.refresh': () => partial } }) })
+
+  await view.press({ type: 'Button', text: 'Active Sessions' })
+  await view.press({ text: 'Refresh' })
+  assert.ok(view.find({ text: /Selected source unavailable/ }))
+  assert.ok(view.find({ text: /runtime is unreachable/ }))
+  assert.ok(view.find({ text: /No active sessions/ }))
+  assert.ok(view.find({ text: /no direct bot sessions or worker records with state working/ }))
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('Active Sessions distinguishes an authoritative empty active list', async () => {
+  const empty = { capturedAt: Date.now(), workers: [], sources: snapshot.sources ?? [] }
+  const view = await mount(panel, { host: mockHost({ requests: { 'overview.sessions.refresh': () => empty } }) })
+
+  await view.press({ type: 'Button', text: 'Active Sessions' })
+  await view.press({ text: 'Refresh' })
+  assert.ok(view.find({ text: /No active sessions/ }))
+  assert.deepEqual(view.errors, [])
   await view.unmount()
 })
 

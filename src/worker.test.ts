@@ -5,6 +5,7 @@ import {
   DISCOVERY_ARGS,
   ENVIRONMENT_ARGS,
   FixedSendError,
+  activeAgentArgs,
   agentSendArgs,
   agentShowArgs,
   chatArgs,
@@ -12,6 +13,8 @@ import {
   discoverSources,
   fitsAgentSendTransport,
   itemArgs,
+  openActiveWorkerWorkspace,
+  refreshActiveSessions,
   refreshSelected,
   sendHomeMessage,
   windowsCommandLineLength,
@@ -332,7 +335,9 @@ test('queries only the explicitly selected authoritative bot/runtime pairing', a
 
   const result = await refreshSelected({ sourceKeys: [CASEY.key] }, new AbortController().signal, runner, 1_000)
 
-  assert.deepEqual(calls, [DISCOVERY_ARGS, ENVIRONMENT_ARGS, itemArgs(CASEY), workArgs(CASEY), closedItemArgs(CASEY)])
+  assert.deepEqual(calls, [
+    DISCOVERY_ARGS, ENVIRONMENT_ARGS, itemArgs(CASEY), workArgs(CASEY), closedItemArgs(CASEY)
+  ])
   assert.equal(result.jobs[0].source?.key, CASEY.key)
   assert.equal(result.jobs[0].title, 'Casey original Item title')
   assert.equal(calls.slice(2).some((args) => args.includes(AVERY_SOURCE.botName) || args.includes(BLAIR.botName)), false)
@@ -425,7 +430,9 @@ test('accepts legacy saved selections but resolves them to the current immutable
   )
 
   assert.equal(result.jobs[0].source?.key, CASEY.key)
-  assert.deepEqual(calls.slice(2), [itemArgs(CASEY), workArgs(CASEY), closedItemArgs(CASEY)])
+  assert.deepEqual(calls.slice(2), [
+    itemArgs(CASEY), workArgs(CASEY), closedItemArgs(CASEY)
+  ])
 })
 
 test('rejects a stale runtime identity without making Item or work reads', async () => {
@@ -466,6 +473,202 @@ test('keeps successful selected sources visible when another selected source fai
   assert.equal(result.jobs[0].source?.key, CASEY.key)
   assert.equal(result.sources?.filter((source) => source.status === 'error').length, 1)
   assert.ok(result.warnings.some((warning) => warning.includes('Avery')))
+})
+
+test('combines active workers from multiple selected bots and keeps their source mapping', async () => {
+  const runner = async (args: readonly string[]) => {
+    if (args[0] === 'bot' && args[1] === 'list') return discovery
+    if (args[0] === 'environment') return environments
+    if (args[1] === 'item') return { ok: true, result: { items: [] } }
+    const botName = args[args.indexOf('--bot') + 1]
+    const source = botName === BLAIR.botName ? BLAIR : CASEY
+    return {
+      ok: true,
+      result: {
+        items: [{
+          id: `work-${source.label}`,
+          dispatchId: `ctx-${source.label}`,
+          title: `${source.label} active task`,
+          state: 'working',
+          agent: 'codex',
+          workspace: `${source.label} workspace`,
+          server: null,
+          startedAt: source === BLAIR ? 400 : 300
+        }]
+      }
+    }
+  }
+
+  const result = await refreshSelected(
+    { sourceKeys: [CASEY.key, BLAIR.key] },
+    new AbortController().signal,
+    runner,
+    2_000
+  )
+
+  assert.deepEqual(result.workers.map((worker) => worker.source.key), [BLAIR.key, CASEY.key])
+  assert.deepEqual(result.workers.map((worker) => worker.title), ['Blair active task', 'Casey active task'])
+  assert.ok(result.workers.every((worker) => worker.workspace?.endsWith(' workspace')))
+})
+
+test('refreshes active sessions independently and preserves workers when direct bot sessions fail', async () => {
+  const runner = async (args: readonly string[]) => {
+    if (args[0] === 'bot' && args[1] === 'list') return discovery
+    if (args[0] === 'environment') return environments
+    if (args[1] === 'chats' || args[0] === 'agent') throw new Error('chat source unavailable')
+    return {
+      ok: true,
+      result: {
+        items: [
+          { id: 'active-worker', dispatchId: 'ctx-active', title: 'Active worker', state: 'working', agent: 'codex',
+            workspace: 'Casey workspace', server: null, startedAt: 500 },
+          { id: 'idle-worker', dispatchId: 'ctx-idle', title: 'Idle worker', state: 'completed', agent: 'codex',
+            workspace: 'Casey workspace', server: null, startedAt: 400 }
+        ]
+      }
+    }
+  }
+
+  const result = await refreshActiveSessions(
+    { sourceKeys: [CASEY.key] },
+    new AbortController().signal,
+    runner,
+    2_000
+  )
+
+  assert.deepEqual(result.workers.map((worker) => worker.title), ['Active worker'])
+  assert.equal(result.workers[0]?.kind, 'worker')
+  assert.equal(result.sources[0]?.status, 'partial')
+  assert.ok(result.sources[0]?.message.includes('Direct bot sessions could not be read'))
+})
+
+test('opens the exact active workspace for a selected paired bot through the native host API', async () => {
+  const workspaceId = 'repo-id::D:/workspaces/casey-active'
+  const nativeWorkspaceId = `runtime:${CASEY.selector}|${workspaceId}`
+  const hostCalls: { method: string; params: unknown }[] = []
+  const host = {
+    has: (method: string) => method === 'workspace.list' || method === 'workspace.open',
+    call: async (method: string, params: unknown) => {
+      hostCalls.push({ method, params })
+      if (method === 'workspace.list') {
+        return {
+          workspaces: [{ id: nativeWorkspaceId, kind: 'worktree', name: 'Casey active', path: 'D:/workspaces/casey-active',
+            branch: 'codex/worker', hostId: `runtime:${CASEY.selector}` }],
+          truncated: false
+        }
+      }
+      return { opened: true }
+    }
+  }
+  const runner = async (args: readonly string[]) => {
+    if (args[0] === 'bot' && args[1] === 'list') return discovery
+    if (args[0] === 'environment') return environments
+    return {
+      ok: true,
+      result: {
+        items: [{ id: 'casey-worker', dispatchId: 'ctx-casey', title: 'Casey task', state: 'working', agent: 'codex',
+          workspace: 'Casey active', server: null, startedAt: 500 }],
+        workspaces: [{ id: workspaceId, name: 'Casey active', agent: 'agent working' }]
+      }
+    }
+  }
+
+  const result = await openActiveWorkerWorkspace(
+    { sourceKey: CASEY.key, workerId: 'casey-worker', workspaceId },
+    [pairingSourceKey(CASEY)],
+    new AbortController().signal,
+    host as any,
+    runner
+  )
+
+  assert.equal(result.status, 'opened')
+  assert.deepEqual(hostCalls.map(({ method }) => method), ['workspace.list', 'workspace.open'])
+  assert.deepEqual(hostCalls[1].params, { workspaceId: nativeWorkspaceId })
+})
+
+test('opens an active workspace by its unique official path when paired host and work APIs use different IDs', async () => {
+  const workWorkspaceId = 'repo-id::/remote/workspaces/casey-active'
+  const hostWorkspaceId = 'host-workspace-id-that-differs'
+  const hostCalls: { method: string; params: unknown }[] = []
+  const host = {
+    has: (method: string) => method === 'workspace.list' || method === 'workspace.open',
+    call: async (method: string, params: unknown) => {
+      hostCalls.push({ method, params })
+      if (method === 'workspace.list') {
+        return {
+          workspaces: [{ id: hostWorkspaceId, kind: 'worktree', name: 'Renamed in sidebar', path: '/remote/workspaces/casey-active',
+            branch: 'codex/worker', hostId: `runtime:${CASEY.selector}` }],
+          truncated: false
+        }
+      }
+      return { opened: true }
+    }
+  }
+  const runner = async (args: readonly string[]) => {
+    if (args[0] === 'bot' && args[1] === 'list') return discovery
+    if (args[0] === 'environment') return environments
+    return {
+      ok: true,
+      result: {
+        items: [{ id: 'casey-worker', dispatchId: 'ctx-casey', title: 'Casey task', state: 'working', agent: 'codex',
+          workspace: 'Casey active', server: null, startedAt: 500 }],
+        workspaces: [{ id: workWorkspaceId, name: 'Casey active', agent: 'agent working' }]
+      }
+    }
+  }
+
+  const result = await openActiveWorkerWorkspace(
+    { sourceKey: CASEY.key, workerId: 'casey-worker', workspaceId: workWorkspaceId },
+    [pairingSourceKey(CASEY)],
+    new AbortController().signal,
+    host as any,
+    runner
+  )
+
+  assert.equal(result.status, 'opened')
+  assert.deepEqual(hostCalls[1].params, { workspaceId: hostWorkspaceId })
+})
+
+test('does not open an ambiguous active workspace name', async () => {
+  const workWorkspaceId = 'repo-id::/remote/workspaces/casey-active'
+  const hostCalls: { method: string; params: unknown }[] = []
+  const host = {
+    has: (method: string) => method === 'workspace.list' || method === 'workspace.open',
+    call: async (method: string, params: unknown) => {
+      hostCalls.push({ method, params })
+      return {
+        workspaces: [
+          { id: 'first-host-workspace', kind: 'worktree', name: 'Casey active', path: '/one', branch: null, hostId: null },
+          { id: 'second-host-workspace', kind: 'worktree', name: 'Casey active', path: '/two', branch: null, hostId: null }
+        ],
+        truncated: false
+      }
+    }
+  }
+  const runner = async (args: readonly string[]) => {
+    if (args[0] === 'bot' && args[1] === 'list') return discovery
+    if (args[0] === 'environment') return environments
+    return {
+      ok: true,
+      result: {
+        items: [{ id: 'casey-worker', dispatchId: 'ctx-casey', title: 'Casey task', state: 'working', agent: 'codex',
+          workspace: 'Casey active', server: null, startedAt: 500 }],
+        workspaces: [{ id: workWorkspaceId, name: 'Casey active', agent: 'agent working' }]
+      }
+    }
+  }
+
+  const result = await openActiveWorkerWorkspace(
+    { sourceKey: CASEY.key, workerId: 'casey-worker', workspaceId: workWorkspaceId },
+    [pairingSourceKey(CASEY)],
+    new AbortController().signal,
+    host as any,
+    runner
+  )
+
+  assert.equal(result.status, 'unavailable')
+  assert.equal(result.message, 'More than one reachable workspace matches this worker; none was opened.')
+  assert.deepEqual(hostCalls.map(({ method }) => method), ['workspace.list'])
 })
 
 test('refreshes and sends on the new runtime only for the same paired bot', async () => {

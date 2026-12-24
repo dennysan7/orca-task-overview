@@ -23,8 +23,9 @@ All three examples use fictional bots and Items.
 1. Open **Task Overview** from the Orca sidebar. The **+** menu also opens a Task Overview workspace tab.
 2. In the sidebar, open **Settings** and add the local or paired bots you want to follow.
 3. Return to **Home**. Expand an Item to see its status details, any current decision prompts, and its original chat title when Orca supplies one.
+4. Open **Active Sessions** to see direct bot chats and worker records whose authoritative Orca state is `working`. Its **Cakupan** selector defaults to **Bot di Settings**; choose **Semua bot** to include every bot visible through the current Orca access without changing the Settings selection. Each row is labeled **Bot** or **Worker** and keeps the task title plus workspace or server when Orca reports them. Activate a Worker row whose workspace is available (click, double-click, or keyboard activation) to open that exact workspace through Orca's native workspace navigation.
 
-Home refreshes while visible. Select **Refresh** to fetch current data immediately. **Warnings** shows problems from the same refresh. The Home Chat composer sends only when you press **Send** with a selected recipient. Selecting a decision option prepares a draft for the selected Item owner. Review the draft and press **Send** when ready. Home, Warnings, and Settings stay visible in one row as the sidebar narrows. Settings waits for source discovery to finish before marking a saved pairing unavailable.
+Home and Active Sessions use separate requests and refresh only while their own tab is visible. Opening or returning to either tab fetches current data; switching away or closing the panel stops its polling. Home and Active Sessions show their last refresh with live seconds (`42s ago`, then `1m 0s ago`) while the respective tab is visible without fetching again. Settings offers Active Sessions refresh intervals of Off, 1, 2, 5, or 10 minutes; each change is saved directly, Off keeps only the manual **Refresh** action, and an existing installation without that setting uses 2 minutes. Select **Refresh** to fetch current data immediately. **Warnings** shows problems from the latest Home refresh. Active Sessions keeps results from reachable sources visible when another runtime is unavailable, and distinguishes that partial result from a successful refresh with no active sessions. Done or idle bot chats and completed, failed, or idle worker records are excluded. The Home Chat composer sends only when you press **Send** with a selected recipient. Selecting a decision option prepares a draft for the selected Item owner. Review the draft and press **Send** when ready. Home, Active Sessions, Warnings, and Settings stay visible in one row as the sidebar narrows. Settings waits for source discovery to finish before marking a saved pairing unavailable.
 
 ## Group a child Item under its parent
 
@@ -59,8 +60,8 @@ Requires Orca 1.4.316 or later. Install from the plugin folder using Orca's plug
 
 ## Data and access
 
-- The initial bot selection is empty. Discovery reads the local and paired bot roster through Orca. Refresh reads Items and work only for the sources you select. Task Overview keeps the bot selected when its runtime UUID changes on the same Orca pairing.
-- The plugin stores selection, display preferences, the last Home Chat selection and the last sidebar refresh locally. The workspace tab file contains no Item data.
+- The initial bot selection is empty. Discovery reads the local and paired bot roster through Orca. Refresh reads Items and official work records only for the sources you select. Task Overview keeps the bot selected when its runtime UUID changes on the same Orca pairing.
+- The plugin stores selection, display preferences, the last Home Chat selection, the last Home refresh, and the last active-session refresh locally. The workspace tab file contains no Item data.
 - The worker uses fixed Orca CLI commands. It checks the selected bot and runtime before sending and verifies the destination is that bot's owner Home Chat. It never retries an ambiguous send automatically.
 - The plugin has no analytics, telemetry, or external service of its own.
 

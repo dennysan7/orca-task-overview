@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "task-overview",
   "name": "Task Overview",
-  "version": "0.2.3",
+  "version": "0.6.41",
   "license": "MIT",
   "description": "Review Items and work across selected Orca bots in a sidebar or workspace tab.",
   "engines": {
@@ -14,6 +14,12 @@
   "capabilities": [
     {
       "kind": "storage:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
     }
   ],
   "contributes": {

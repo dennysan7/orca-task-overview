@@ -3,9 +3,9 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { BotSource, HomeChatTarget, HomeMessageResult, JobSnapshot, ProgressSnapshot, SourceRefreshResult } from './model'
+import type { ActiveSessionsSnapshot, ActiveWorker, BotSource, HomeChatTarget, HomeMessageResult, JobSnapshot, ProgressSnapshot, SourceRefreshResult, WorkspaceOpenResult } from './model'
 import './protocol'
-import { buildSnapshot } from './snapshot-builder'
+import { buildSnapshot, parseActiveBotSessions, parseActiveWorkers } from './snapshot-builder'
 import { emptySnapshot } from './empty-snapshot'
 
 function resolveOrcaExecutable(): string {
@@ -148,6 +148,10 @@ export function workArgs(source: BotSource): readonly string[] {
 
 export function chatArgs(source: BotSource): readonly string[] {
   return Object.freeze(['bot', 'chats', '--environment', source.selector, '--bot', source.botName, '--json'])
+}
+
+export function activeAgentArgs(source: BotSource): readonly string[] {
+  return Object.freeze(['agent', 'list', '--environment', source.selector, '--state', 'working', '--json'])
 }
 
 export function agentShowArgs(source: BotSource, sessionId: string): readonly string[] {
@@ -385,6 +389,75 @@ function selectedKeys(input: unknown): string[] {
   return [...new Set(request.sourceKeys.map((value) => boundedText(value, 'source key')))]
 }
 
+function workspaceOpenInput(input: unknown): { sourceKey: string; workerId: string; workspaceId: string } {
+  const request = record(input, 'workspace open request')
+  return {
+    sourceKey: boundedText(request.sourceKey, 'source key'),
+    workerId: boundedText(request.workerId, 'worker id'),
+    workspaceId: boundedText(request.workspaceId, 'workspace id')
+  }
+}
+
+export async function openActiveWorkerWorkspace(
+  input: unknown,
+  persistedSelectedSourceKeys: unknown,
+  signal: AbortSignal,
+  host: OrcaWorkerApi['host'],
+  runner: FixedRunner = runFixedReadOnly
+): Promise<WorkspaceOpenResult> {
+  try {
+    const request = workspaceOpenInput(input)
+    const sources = discoverSources(
+      await runner(DISCOVERY_ARGS, signal),
+      await runner(ENVIRONMENT_ARGS, signal)
+    )
+    const source = exactSource(sources, request.sourceKey)
+    const byKey = sourceIndex(sources)
+    if (!persistedSelection(persistedSelectedSourceKeys).some((key) => byKey.get(key)?.key === source.key)) {
+      return { status: 'unavailable', message: 'This worker bot is no longer selected in Settings.' }
+    }
+    const worker = parseActiveWorkers(await runner(workArgs(source), signal), source)
+      .find((candidate) => candidate.id === request.workerId && candidate.workspaceId === request.workspaceId)
+    if (!worker) {
+      return { status: 'unavailable', message: 'This worker is no longer active in the requested workspace.' }
+    }
+    if (!host.has('workspace.list') || !host.has('workspace.open')) {
+      return { status: 'unavailable', message: 'This Orca runtime does not support native workspace navigation.' }
+    }
+    const listed = await host.call('workspace.list', { includeStatus: false }, { signal })
+    const nativeWorkspaceId = source.selector === 'local'
+      ? `local|${request.workspaceId}`
+      : `runtime:${source.selector}|${request.workspaceId}`
+    const exactWorkspaces = listed.workspaces.filter((candidate) =>
+      candidate.id === request.workspaceId || candidate.id === nativeWorkspaceId
+    )
+    const separator = request.workspaceId.indexOf('::')
+    const workPath = separator >= 0 ? request.workspaceId.slice(separator + 2) : ''
+    const pathWorkspaces = exactWorkspaces.length === 0 && workPath
+      ? listed.workspaces.filter((candidate) => candidate.path === workPath)
+      : []
+    const namedWorkspaces = exactWorkspaces.length === 0 && pathWorkspaces.length === 0 && worker.workspace
+      ? listed.workspaces.filter((candidate) => candidate.name === worker.workspace)
+      : []
+    const matches = exactWorkspaces.length > 0
+      ? exactWorkspaces
+      : pathWorkspaces.length > 0
+        ? pathWorkspaces
+        : namedWorkspaces
+    if (matches.length === 0) {
+      return { status: 'unavailable', message: 'The exact workspace is not reachable from this Orca runtime.' }
+    }
+    if (matches.length > 1) {
+      return { status: 'unavailable', message: 'More than one reachable workspace matches this worker; none was opened.' }
+    }
+    const workspace = matches[0]
+    await host.call('workspace.open', { workspaceId: workspace.id }, { signal })
+    return { status: 'opened', message: `Opened workspace ${workspace.name}.` }
+  } catch {
+    return { status: 'error', message: 'Orca could not verify or open the requested worker workspace.' }
+  }
+}
+
 function mergeSnapshots(
   successful: readonly ProgressSnapshot[],
   results: readonly SourceRefreshResult[],
@@ -393,6 +466,15 @@ function mergeSnapshots(
   historyWarnings: readonly string[]
 ): ProgressSnapshot {
   const jobs = successful.flatMap((snapshot) => snapshot.jobs)
+  const sessionKeys = new Set<string>()
+  const workers = successful.flatMap((snapshot) => snapshot.workers)
+    .sort((left, right) => right.startedAt - left.startedAt)
+    .filter((session) => {
+      const key = `${session.source.key}:${session.kind ?? 'worker'}:${session.id}`
+      if (sessionKeys.has(key)) return false
+      sessionKeys.add(key)
+      return true
+    })
   const seen = new Set(jobs.map((job) => job.uid).filter((uid) => uid !== undefined))
   const closedByParent = new Map<string, JobSnapshot[]>()
   for (const job of closedJobs) {
@@ -425,6 +507,7 @@ function mergeSnapshots(
     newestItemAt: jobs.length > 0 ? Math.max(...jobs.map((job) => job.updatedAt)) : null,
     staleAfterMinutes: 15,
     jobs,
+    workers,
     relation: successful.reduce((total, snapshot) => ({
       itemDispatchLinks: total.itemDispatchLinks + snapshot.relation.itemDispatchLinks,
       workRecords: total.workRecords + snapshot.relation.workRecords,
@@ -469,7 +552,12 @@ export async function refreshSelected(
       const itemPayload = await runner(itemArgs(source), signal)
       const workPayload = await runner(workArgs(source), signal)
       const snapshot = buildSnapshot(itemPayload, workPayload, capturedAt, source)
-      const result: SourceRefreshResult = { source, status: 'ok', message: 'Read-only Item and work data loaded.', itemCount: snapshot.jobs.length }
+      const result: SourceRefreshResult = {
+        source,
+        status: 'ok',
+        message: 'Read-only Item and work data loaded.',
+        itemCount: snapshot.jobs.length
+      }
       try {
         const closedPayload = await runner(closedItemArgs(source), signal)
         const history = buildSnapshot(closedPayload, workPayload, capturedAt, source)
@@ -498,6 +586,89 @@ export async function refreshSelected(
   return mergeSnapshots(successful, results, capturedAt, closedJobs, historyWarnings)
 }
 
+export async function refreshActiveSessions(
+  input: unknown,
+  signal: AbortSignal,
+  runner: FixedRunner = runFixedReadOnly,
+  capturedAt = Date.now()
+): Promise<ActiveSessionsSnapshot> {
+  const keys = selectedKeys(input)
+  if (keys.length === 0) return { capturedAt, workers: [], sources: [] }
+  const sources = discoverSources(
+    await runner(DISCOVERY_ARGS, signal),
+    await runner(ENVIRONMENT_ARGS, signal)
+  )
+  const byKey = sourceIndex(sources)
+  const workers: ActiveWorker[] = []
+  const results: SourceRefreshResult[] = []
+
+  async function refreshSource(key: string): Promise<{ workers: ActiveWorker[]; result: SourceRefreshResult }> {
+    const source = byKey.get(key)
+    if (!source) return {
+      workers: [],
+      result: { source: null, status: 'error', message: 'The selected bot/runtime pairing is no longer available.', itemCount: 0 }
+    }
+    let direct: ActiveWorker[] | null = null
+    let child: ActiveWorker[] | null = null
+    try {
+      const [chatPayload, agentPayload] = await Promise.all([
+        runner(chatArgs(source), signal),
+        runner(activeAgentArgs(source), signal)
+      ])
+      direct = parseActiveBotSessions(chatPayload, agentPayload, source)
+    } catch {
+      direct = null
+    }
+    try {
+      child = parseActiveWorkers(await runner(workArgs(source), signal), source)
+    } catch {
+      child = null
+    }
+    if (direct === null && child === null) return {
+      workers: [],
+      result: { source, status: 'error', message: 'Active bot and worker session sources could not be read.', itemCount: 0 }
+    }
+    const partial = direct === null || child === null
+    return {
+      workers: [...(direct ?? []), ...(child ?? [])],
+      result: {
+        source,
+        status: partial ? 'partial' : 'ok',
+        message: direct === null
+          ? 'Direct bot sessions could not be read; active workers remain visible.'
+          : child === null
+            ? 'Active workers could not be read; direct bot sessions remain visible.'
+            : 'Active bot and worker sessions loaded.',
+        itemCount: 0
+      }
+    }
+  }
+
+  for (let start = 0; start < keys.length; start += REFRESH_BATCH_SIZE) {
+    signal.throwIfAborted()
+    const batch = await Promise.all(keys.slice(start, start + REFRESH_BATCH_SIZE).map(refreshSource))
+    for (const entry of batch) {
+      results.push(entry.result)
+      workers.push(...entry.workers)
+    }
+  }
+  signal.throwIfAborted()
+  if (!results.some((entry) => entry.status !== 'error')) throw new Error('Every selected active session source failed.')
+  const seen = new Set<string>()
+  return {
+    capturedAt,
+    workers: workers
+      .filter((worker) => {
+        const key = `${worker.source.key}\0${worker.kind ?? 'worker'}\0${worker.id}`
+        if (seen.has(key)) return false
+        seen.add(key)
+        return true
+      })
+      .sort((left, right) => right.startedAt - left.startedAt),
+    sources: results
+  }
+}
+
 export default function activate(orca: OrcaWorkerApi) {
   orca.panels.handle('overview.sources.list', async (_input, context) => {
     const botPayload = await runFixedReadOnly(DISCOVERY_ARGS, context.signal)
@@ -505,6 +676,7 @@ export default function activate(orca: OrcaWorkerApi) {
     return { sources: discoverSources(botPayload, environmentPayload) }
   })
   orca.panels.handle('overview.snapshot.refresh', async (input, context) => refreshSelected(input, context.signal))
+  orca.panels.handle('overview.sessions.refresh', async (input, context) => refreshActiveSessions(input, context.signal))
   orca.panels.handle('overview.snapshot.refresh-selected', async (_input, context) => {
     const sourceKeys = persistedSelection(await orca.storage.get('selectedSourceKeys'))
     return refreshSelected({ sourceKeys }, context.signal)
@@ -512,5 +684,9 @@ export default function activate(orca: OrcaWorkerApi) {
   orca.panels.handle('overview.home-message.send', async (input, context) => {
     const persistedSelectedSourceKeys = await orca.storage.get('selectedSourceKeys')
     return sendHomeMessage(input, persistedSelectedSourceKeys, context.signal)
+  })
+  orca.panels.handle('overview.workspace.open', async (input, context) => {
+    const persistedSelectedSourceKeys = await orca.storage.get('selectedSourceKeys')
+    return openActiveWorkerWorkspace(input, persistedSelectedSourceKeys, context.signal, orca.host)
   })
 }
